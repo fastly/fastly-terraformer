@@ -8,6 +8,7 @@
 clean:
 	- rm generated.tf
 	- rm import.tf
+	- rm fastly.tfquery.hcl
 
 build:
 	- terraform init
@@ -22,6 +23,15 @@ ngwaf:
 	./fastly-terraformer -import ngwaf
 	- terraform plan -generate-config-out=generated.tf
 
+# query targets the fastly-beta provider's explicit resource family. Before running,
+# copy providers-beta.tf.example to providers.tf (see that file for details) and run
+# `terraform init`.
+query:
+	go build -o fastly-terraformer
+	./fastly-terraformer -provider beta
+	- terraform plan -generate-config-out=generated.tf
+	- terraform query -generate-config-out=generated.tf
+
 rengwaf:
 	make clean
 	make ngwaf
@@ -29,3 +39,7 @@ rengwaf:
 rerun:
 	make clean
 	make run
+
+rerun-query:
+	make clean
+	make query

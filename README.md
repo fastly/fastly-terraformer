@@ -75,6 +75,29 @@
 - ✅ **`fastly_ngwaf_thresholds`** - Rate limiting thresholds
 - ✅ **`fastly_ngwaf_virtual_patches`** - Virtual security patches
 
+## Experimental: fastly-beta Provider Support
+
+`fastly-terraformer` can also target the [`fastly-beta` provider](https://registry.terraform.io/providers/fastly/fastly-beta/latest/docs)'s **explicit resource family** (`fastly_service_cdn`/`fastly_service_compute` plus first-class per-object resources, as opposed to the auto-compatibility family) via `-provider beta`. This is experimental and only covers a verified subset of the ~91 resources fastly-beta documents:
+
+- **Handled by `terraform query` instead of hand-written imports**: `fastly_service_cdn`, `fastly_service_compute`, `fastly_service_domain`, `fastly_service_backend`, `fastly_service_condition`, `fastly_service_vcl`, `fastly_service_cdn_acl`(+`_entries`), and the 11 `fastly_service_logging_*` types. These support Terraform's native `terraform query -generate-config-out` discovery, which returns fully-populated resource blocks with import blocks already attached — see [Workflow](#beta-workflow) below.
+- **Hand-written imports, same as classic**: `fastly_configstore`, `fastly_kvstore`, `fastly_secretstore`, `fastly_object_storage_access_keys`, `fastly_tls_subscription`, `fastly_tls_activation`, `fastly_tls_certificate`, `fastly_tls_private_key`, `fastly_ngwaf_workspace`, `fastly_ngwaf_signal`, `fastly_ngwaf_workspace_signal`, and the 8 `fastly_ngwaf_workspace_alert_*_integration` types, plus `fastly_ngwaf_workspace_redaction`/`_threshold`/`_virtual_patch`.
+- **Not yet supported under `-provider beta`** (the tool prints a "not yet mapped" message and skips these rather than guess): `fastly_tls_configuration`, `fastly_user`, `fastly_service_authorization` (none appear in fastly-beta's documented resources as of this writing — confirm whether dropped, renamed, or undocumented pre-release before relying on parity), dynamic snippet content (ambiguous between `fastly_service_dynamic_snippet_content` and `fastly_service_dynamic_vcl_snippet` in the beta docs), and NGWAF account/workspace lists and rules (fastly-beta splits these into per-type resources, e.g. `fastly_ngwaf_{country,ip,signal,string,wildcard}_list`, and the exact `List.Type`/`Rule.Type` enum-to-resource-name mapping hasn't been verified).
+
+### Beta Workflow
+
+1. Copy the beta provider config over the classic one (a root module can only have one active, since both use the local provider name `fastly`): `cp providers-beta.tf.example providers.tf`
+2. `terraform init`
+3. `export FASTLY_API_KEY="your-fastly-api-token"` (still required — this is what the Go tool itself uses to call the Fastly REST API for discovery, independent of what the Terraform provider reads)
+4. `export FASTLY_API_TOKEN="your-fastly-api-token"` (the fastly-beta *provider*, at `terraform apply`/`terraform query` time, reads this instead of `FASTLY_API_KEY`)
+5. `./fastly-terraformer -provider beta` — writes `import.tf` (hand-written imports only, per the list above) and `fastly.tfquery.hcl` (one `list` block per query-covered resource type)
+6. `terraform query -generate-config-out=generated.tf` — discovers services, domains, backends, conditions, VCL, ACLs, and logging endpoints
+7. `terraform plan -generate-config-out=generated.tf` — fills in the hand-written-import resources' attributes
+8. Review `import.tf` and `generated.tf`, then `terraform apply`
+
+Unlike the classic provider (and fastly-beta's own auto-compatibility family), the explicit family does **not** clone or activate service versions automatically — generated resources are pinned to whatever version was active (or latest) at discovery time, and further edits require you to manage version cloning/activation yourself.
+
+Makefile shortcuts: `make query` (build + discover + generate) and `make rerun-query` (clean + `make query`).
+
 ## Currently Unsupported Resources (Not Imported)
 
 The following Fastly provider resources are **not currently imported** by this tool:
@@ -154,9 +177,16 @@ The tool supports two import modes and an optional service filter:
 # Import only a specific VCL service (and its associated sub-resources)
 ./fastly-terraformer -vcl-service-id SERVICE_ID
 
+# Target the fastly-beta provider's explicit resource family (experimental, see below)
+./fastly-terraformer -provider beta
+
 # Show help
 ./fastly-terraformer -help
 ```
+
+#### `-provider {classic|beta}`
+
+Selects which Terraform provider the generated resource-type names target. Defaults to `classic` (the `fastly/fastly` provider). See [Experimental: fastly-beta Provider Support](#experimental-fastly-beta-provider-support) for what `beta` covers today.
 
 #### `-vcl-service-id SERVICE_ID`
 

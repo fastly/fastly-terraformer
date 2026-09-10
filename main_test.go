@@ -1,6 +1,8 @@
 package main
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -151,7 +153,7 @@ func TestSanitizeForTerraformResourceName(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			result := sanitizeForTerraformResourceName(tt.input, tt.prefix)
 			if result != tt.expected {
-				t.Errorf("sanitizeForTerraformResourceName(%q, %q) = %q, want %q", 
+				t.Errorf("sanitizeForTerraformResourceName(%q, %q) = %q, want %q",
 					tt.input, tt.prefix, result, tt.expected)
 			}
 		})
@@ -229,7 +231,7 @@ func TestGenerateWorkspacePrefixedResourceName(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			result := generateWorkspacePrefixedResourceName(tt.workspaceID, tt.resourceName, tt.resourceID, tt.basePrefix)
 			if result != tt.expected {
-				t.Errorf("generateWorkspacePrefixedResourceName(%q, %q, %q, %q) = %q, want %q", 
+				t.Errorf("generateWorkspacePrefixedResourceName(%q, %q, %q, %q) = %q, want %q",
 					tt.workspaceID, tt.resourceName, tt.resourceID, tt.basePrefix, result, tt.expected)
 			}
 		})
@@ -242,19 +244,19 @@ func TestGenerateWorkspacePrefixedResourceNameUniqueness(t *testing.T) {
 	workspaceID := "dev_tf_ngwaf_site"
 	resourceName := "foo" // Same name for both resources
 	basePrefix := "ngwaf_workspace_rule"
-	
+
 	// Two different resource IDs representing the same named resources
 	resourceID1 := "67f92e6930d0ab5d50ceca89"
 	resourceID2 := "67f919f39c8407b6764e942f"
-	
+
 	result1 := generateWorkspacePrefixedResourceName(workspaceID, resourceName, resourceID1, basePrefix)
 	result2 := generateWorkspacePrefixedResourceName(workspaceID, resourceName, resourceID2, basePrefix)
-	
+
 	// Results should be different to avoid duplicate import blocks
 	if result1 == result2 {
 		t.Errorf("Expected different resource names for same-named resources, but got: %q and %q", result1, result2)
 	}
-	
+
 	// Both should contain the resource name
 	if !strings.Contains(result1, "foo") {
 		t.Errorf("Expected result1 %q to contain resource name 'foo'", result1)
@@ -262,22 +264,22 @@ func TestGenerateWorkspacePrefixedResourceNameUniqueness(t *testing.T) {
 	if !strings.Contains(result2, "foo") {
 		t.Errorf("Expected result2 %q to contain resource name 'foo'", result2)
 	}
-	
+
 	// Both should contain their respective resource IDs to ensure uniqueness
 	expectedSubstring1 := "tf_67f92e6930d0ab5d50ceca89"
 	expectedSubstring2 := "tf_67f919f39c8407b6764e942f"
-	
+
 	if !strings.Contains(result1, expectedSubstring1) {
 		t.Errorf("Expected result1 %q to contain resource ID substring %q", result1, expectedSubstring1)
 	}
 	if !strings.Contains(result2, expectedSubstring2) {
 		t.Errorf("Expected result2 %q to contain resource ID substring %q", result2, expectedSubstring2)
 	}
-	
+
 	// Verify both results follow the expected pattern: workspace_resourcename_resourceid
 	expectedPattern1 := "dev_tf_ngwaf_site_foo_tf_67f92e6930d0ab5d50ceca89"
 	expectedPattern2 := "dev_tf_ngwaf_site_foo_tf_67f919f39c8407b6764e942f"
-	
+
 	if result1 != expectedPattern1 {
 		t.Errorf("Expected result1 to be %q, got %q", expectedPattern1, result1)
 	}
@@ -401,7 +403,7 @@ func TestFilterServicesByVCLServiceID(t *testing.T) {
 func TestImportNGWAFWorkspaces(t *testing.T) {
 	// This test verifies the function exists and has the right signature
 	// We don't call it because it requires a valid client and would make API calls
-	
+
 	// Verify function signature by checking it can be assigned to a variable
 	fn := importNGWAFWorkspaces
 	_ = fn // Use the variable to avoid unused variable error
@@ -433,7 +435,7 @@ func TestImportNGWAFWorkspaceScopedResources(t *testing.T) {
 	// Verify function signature exists
 	fn := importNGWAFWorkspaceScopedResources
 	_ = fn // Use the variable to avoid unused variable error
-	
+
 	// Test with nil workspaces (should return 0 count and no error)
 	importCount, err := importNGWAFWorkspaceScopedResources(nil, nil, nil)
 	if importCount != 0 {
@@ -449,7 +451,7 @@ func TestImportNGWAFWorkspaceLists(t *testing.T) {
 	// Verify function signature exists
 	fn := importNGWAFWorkspaceLists
 	_ = fn // Use the variable to avoid unused variable error
-	
+
 	// Test with nil workspaces (should return 0 count and no error)
 	importCount, err := importNGWAFWorkspaceLists(nil, nil, nil)
 	if importCount != 0 {
@@ -465,7 +467,7 @@ func TestImportNGWAFWorkspaceRules(t *testing.T) {
 	// Verify function signature exists
 	fn := importNGWAFWorkspaceRules
 	_ = fn // Use the variable to avoid unused variable error
-	
+
 	// Test with nil workspaces (should return 0 count and no error)
 	importCount, err := importNGWAFWorkspaceRules(nil, nil, nil)
 	if importCount != 0 {
@@ -481,7 +483,7 @@ func TestImportNGWAFWorkspaceSignals(t *testing.T) {
 	// Verify function signature exists
 	fn := importNGWAFWorkspaceSignals
 	_ = fn // Use the variable to avoid unused variable error
-	
+
 	// Test with nil workspaces (should return 0 count and no error)
 	importCount, err := importNGWAFWorkspaceSignals(nil, nil, nil)
 	if importCount != 0 {
@@ -655,3 +657,86 @@ func TestImportServiceAuthorizations(t *testing.T) {
 	_ = fn // Use the variable to avoid unused variable error
 }
 
+// TestRT verifies the provider resource-type lookup table: every classic mapping
+// must resolve to a non-empty, "fastly_"-prefixed name for both provider flavors,
+// while unverified beta mappings must resolve to "" rather than a guess.
+func TestRT(t *testing.T) {
+	originalProvider := activeProvider
+	defer func() { activeProvider = originalProvider }()
+
+	for kind, entry := range resourceTypeNames {
+		if entry.classic == "" {
+			t.Errorf("resourceTypeNames[%q].classic is empty; every kind must have a classic mapping", kind)
+		} else if !strings.HasPrefix(entry.classic, "fastly_") {
+			t.Errorf("resourceTypeNames[%q].classic = %q, want a name prefixed with fastly_", kind, entry.classic)
+		}
+		if entry.beta != "" && !strings.HasPrefix(entry.beta, "fastly_") {
+			t.Errorf("resourceTypeNames[%q].beta = %q, want a name prefixed with fastly_", kind, entry.beta)
+		}
+
+		activeProvider = providerClassic
+		if got := rt(kind); got != entry.classic {
+			t.Errorf("rt(%q) under classic = %q, want %q", kind, got, entry.classic)
+		}
+		activeProvider = providerBeta
+		if got := rt(kind); got != entry.beta {
+			t.Errorf("rt(%q) under beta = %q, want %q", kind, got, entry.beta)
+		}
+	}
+
+	// Known-verified beta mappings that must resolve (regression guard against
+	// accidentally clearing a confirmed mapping).
+	verifiedBeta := map[string]string{
+		"service_vcl":         "fastly_service_cdn",
+		"service_compute":     "fastly_service_compute",
+		"configstore":         "fastly_configstore",
+		"ngwaf_alert_datadog": "fastly_ngwaf_workspace_alert_datadog_integration",
+		"ngwaf_redaction":     "fastly_ngwaf_workspace_redaction",
+	}
+	activeProvider = providerBeta
+	for kind, want := range verifiedBeta {
+		if got := rt(kind); got != want {
+			t.Errorf("rt(%q) under beta = %q, want %q", kind, got, want)
+		}
+	}
+
+	// Known-unverified kinds must not silently gain a guessed beta mapping.
+	unverifiedBeta := []string{
+		"user", "service_authorization", "tls_configuration",
+		"ngwaf_account_list", "ngwaf_account_rule",
+		"ngwaf_workspace_list", "ngwaf_workspace_rule",
+		"service_dynamic_snippet_content",
+	}
+	for _, kind := range unverifiedBeta {
+		if got := rt(kind); got != "" {
+			t.Errorf("rt(%q) under beta = %q, want \"\" (unverified mapping)", kind, got)
+		}
+	}
+}
+
+// TestWriteQueryFile verifies the generated .tfquery.hcl contains one `list`
+// block per query-covered resource type, referencing the given provider alias.
+func TestWriteQueryFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "fastly.tfquery.hcl")
+	if err := writeQueryFile(path, "fastly"); err != nil {
+		t.Fatalf("writeQueryFile returned error: %v", err)
+	}
+
+	contents, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("failed to read generated query file: %v", err)
+	}
+	body := string(contents)
+
+	if got := strings.Count(body, "list \""); got != len(queryCoveredResourceTypes) {
+		t.Errorf("got %d `list` blocks, want %d", got, len(queryCoveredResourceTypes))
+	}
+	for _, resourceType := range queryCoveredResourceTypes {
+		if !strings.Contains(body, "list \""+resourceType+"\"") {
+			t.Errorf("query file missing list block for %s", resourceType)
+		}
+	}
+	if got := strings.Count(body, "provider = fastly"); got != len(queryCoveredResourceTypes) {
+		t.Errorf("got %d provider references, want %d", got, len(queryCoveredResourceTypes))
+	}
+}

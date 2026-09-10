@@ -125,6 +125,126 @@ func filterServicesByVCLServiceID(services []*fastly.Service, vclServiceID strin
 	return nil, fmt.Errorf("no VCL service found with ID %s", vclServiceID)
 }
 
+// Provider flavors supported by the -provider flag. providerBeta targets the
+// fastly-beta provider's explicit/default resource family
+// (https://registry.terraform.io/providers/fastly/fastly-beta/latest/docs).
+const (
+	providerClassic = "classic"
+	providerBeta    = "beta"
+)
+
+// activeProvider is set once from the -provider flag in main() and read by rt().
+var activeProvider = providerClassic
+
+// resourceTypeNames maps each logical resource kind this tool discovers to the
+// Terraform resource type name under the classic provider and under fastly-beta's
+// explicit resource family. An empty beta value means the mapping has not been
+// verified against the fastly-beta provider docs yet; rt() skips that resource
+// under -provider beta rather than guessing a name that might not exist.
+var resourceTypeNames = map[string]struct{ classic, beta string }{
+	"service_vcl":     {"fastly_service_vcl", "fastly_service_cdn"},
+	"service_compute": {"fastly_service_compute", "fastly_service_compute"},
+	// Ambiguous: fastly-beta docs list both service_dynamic_snippet_content.md
+	// (likely the auto-family nested equivalent) and service_dynamic_vcl_snippet.md
+	// (likely the explicit-family resource). Verify before mapping.
+	"service_dynamic_snippet_content": {"fastly_service_dynamic_snippet_content", ""},
+	"configstore":                     {"fastly_configstore", "fastly_configstore"},
+	"kvstore":                         {"fastly_kvstore", "fastly_kvstore"},
+	"secretstore":                     {"fastly_secretstore", "fastly_secretstore"},
+	"object_storage_access_keys":      {"fastly_object_storage_access_keys", "fastly_object_storage_access_keys"},
+	"tls_subscription":                {"fastly_tls_subscription", "fastly_tls_subscription"},
+	"tls_activation":                  {"fastly_tls_activation", "fastly_tls_activation"},
+	"tls_certificate":                 {"fastly_tls_certificate", "fastly_tls_certificate"},
+	// No matching resource doc found under fastly-beta; verify before mapping.
+	"tls_configuration": {"fastly_tls_configuration", ""},
+	"tls_private_key":   {"fastly_tls_private_key", "fastly_tls_private_key"},
+	// Not present among fastly-beta's documented resources as of this writing;
+	// confirm whether dropped, renamed, or simply undocumented pre-release.
+	"user":                  {"fastly_user", ""},
+	"service_authorization": {"fastly_service_authorization", ""},
+	"ngwaf_workspace":       {"fastly_ngwaf_workspace", "fastly_ngwaf_workspace"},
+	// fastly-beta splits account/workspace lists and rules into per-type resources
+	// (e.g. ngwaf_{country,ip,signal,string,wildcard}_list, ngwaf_{request,signal,
+	// rate_limit,templated_signal}_rule). Mapping requires knowing which List.Type/
+	// Rule.Type enum value corresponds to which resource name; verify before mapping.
+	"ngwaf_account_list":          {"fastly_ngwaf_account_list", ""},
+	"ngwaf_account_rule":          {"fastly_ngwaf_account_rule", ""},
+	"ngwaf_account_signal":        {"fastly_ngwaf_account_signal", "fastly_ngwaf_signal"},
+	"ngwaf_workspace_list":        {"fastly_ngwaf_workspace_list", ""},
+	"ngwaf_workspace_rule":        {"fastly_ngwaf_workspace_rule", ""},
+	"ngwaf_workspace_signal":      {"fastly_ngwaf_workspace_signal", "fastly_ngwaf_workspace_signal"},
+	"ngwaf_alert_datadog":         {"fastly_ngwaf_alert_datadog_integration", "fastly_ngwaf_workspace_alert_datadog_integration"},
+	"ngwaf_alert_jira":            {"fastly_ngwaf_alert_jira_integration", "fastly_ngwaf_workspace_alert_jira_integration"},
+	"ngwaf_alert_mailing_list":    {"fastly_ngwaf_alert_mailing_list_integration", "fastly_ngwaf_workspace_alert_mailing_list_integration"},
+	"ngwaf_alert_microsoft_teams": {"fastly_ngwaf_alert_microsoft_teams_integration", "fastly_ngwaf_workspace_alert_microsoft_teams_integration"},
+	"ngwaf_alert_opsgenie":        {"fastly_ngwaf_alert_opsgenie_integration", "fastly_ngwaf_workspace_alert_opsgenie_integration"},
+	"ngwaf_alert_pagerduty":       {"fastly_ngwaf_alert_pagerduty_integration", "fastly_ngwaf_workspace_alert_pagerduty_integration"},
+	"ngwaf_alert_slack":           {"fastly_ngwaf_alert_slack_integration", "fastly_ngwaf_workspace_alert_slack_integration"},
+	"ngwaf_alert_webhook":         {"fastly_ngwaf_alert_webhook_integration", "fastly_ngwaf_workspace_alert_webhook_integration"},
+	"ngwaf_redaction":             {"fastly_ngwaf_redaction", "fastly_ngwaf_workspace_redaction"},
+	"ngwaf_thresholds":            {"fastly_ngwaf_thresholds", "fastly_ngwaf_workspace_threshold"},
+	"ngwaf_virtual_patches":       {"fastly_ngwaf_virtual_patches", "fastly_ngwaf_workspace_virtual_patch"},
+}
+
+// queryCoveredResourceTypes are the fastly-beta explicit-family resource types that
+// support Terraform's native `terraform query -generate-config-out` discovery
+// (see docs/list-resources in the fastly-beta provider repo). fastly-terraformer
+// does not hand-write import blocks for these under -provider beta; instead it
+// emits a .tfquery.hcl file and the user runs `terraform query` directly.
+var queryCoveredResourceTypes = []string{
+	"fastly_service_cdn",
+	"fastly_service_compute",
+	"fastly_service_domain",
+	"fastly_service_backend",
+	"fastly_service_condition",
+	"fastly_service_vcl",
+	"fastly_service_cdn_acl",
+	"fastly_service_cdn_acl_entries",
+	"fastly_service_logging_bigquery",
+	"fastly_service_logging_blobstorage",
+	"fastly_service_logging_cloudfiles",
+	"fastly_service_logging_datadog",
+	"fastly_service_logging_gcs",
+	"fastly_service_logging_https",
+	"fastly_service_logging_newrelic",
+	"fastly_service_logging_newrelicotlp",
+	"fastly_service_logging_s3",
+	"fastly_service_logging_splunk",
+	"fastly_service_logging_sumologic",
+	"fastly_service_logging_syslog",
+}
+
+// rt returns the Terraform resource type name for kind under the active provider
+// flavor. It returns "" if the mapping for that flavor hasn't been verified yet;
+// callers must check for that and skip rather than emit a guessed resource type.
+func rt(kind string) string {
+	entry, ok := resourceTypeNames[kind]
+	if !ok {
+		log.Fatalf("internal error: unknown resource kind %q", kind)
+	}
+	if activeProvider == providerBeta {
+		return entry.beta
+	}
+	return entry.classic
+}
+
+// writeQueryFile writes a .tfquery.hcl file with one `list` block per
+// query-covered fastly-beta resource type, for use with
+// `terraform query -generate-config-out=<file>`.
+func writeQueryFile(path, providerLocalName string) error {
+	queryFile := hclwrite.NewEmptyFile()
+	queryBody := queryFile.Body()
+	for _, resourceType := range queryCoveredResourceTypes {
+		listBlock := queryBody.AppendNewBlock("list", []string{resourceType, "all"})
+		listBody := listBlock.Body()
+		listBody.SetAttributeTraversal("provider", hcl.Traversal{
+			hcl.TraverseRoot{Name: providerLocalName},
+		})
+		queryBody.AppendNewline()
+	}
+	return os.WriteFile(path, queryFile.Bytes(), 0644)
+}
+
 // importNGWAFWorkspaces handles importing NGWAF workspace resources
 func importNGWAFWorkspaces(client *fastly.Client, rootBody *hclwrite.Body) (*workspaces.Workspaces, int, error) {
 	fmt.Println("\nFetching NGWAF workspaces...")
@@ -132,6 +252,12 @@ func importNGWAFWorkspaces(client *fastly.Client, rootBody *hclwrite.Body) (*wor
 	if err != nil {
 		log.Printf("Error listing NGWAF workspaces: %v. Skipping NGWAF workspace imports.", err)
 		return nil, 0, err
+	}
+
+	resourceType := rt("ngwaf_workspace")
+	if resourceType == "" {
+		fmt.Printf("Skipping NGWAF workspace imports: not yet mapped for the %s provider.\n", activeProvider)
+		return ngwafWorkspaces, 0, nil
 	}
 
 	importCount := 0
@@ -163,13 +289,13 @@ func importNGWAFWorkspaces(client *fastly.Client, rootBody *hclwrite.Body) (*wor
 			// Note: Using fastly_ngwaf_workspace based on Fastly provider conventions
 			// This should match the actual Terraform provider resource name for NGWAF workspaces
 			workspaceImportBody.SetAttributeTraversal("to", hcl.Traversal{
-				hcl.TraverseRoot{Name: "fastly_ngwaf_workspace"},
+				hcl.TraverseRoot{Name: resourceType},
 				hcl.TraverseAttr{Name: tfWorkspaceResourceName},
 			})
 			rootBody.AppendNewline()
 			importCount++
 
-			fmt.Printf("  Added import for NGWAF workspace: %s (ID: %s) as fastly_ngwaf_workspace.%s\n", workspace.Name, workspace.WorkspaceID, tfWorkspaceResourceName)
+			fmt.Printf("  Added import for NGWAF workspace: %s (ID: %s) as %s.%s\n", workspace.Name, workspace.WorkspaceID, resourceType, tfWorkspaceResourceName)
 		}
 	}
 
@@ -188,6 +314,12 @@ func importNGWAFAccountLists(client *fastly.Client, rootBody *hclwrite.Body) (*l
 	if err != nil {
 		log.Printf("Error listing NGWAF account lists: %v. Skipping NGWAF list imports.", err)
 		return nil, 0, err
+	}
+
+	resourceType := rt("ngwaf_account_list")
+	if resourceType == "" {
+		fmt.Printf("Skipping NGWAF account list imports: not yet mapped for the %s provider.\n", activeProvider)
+		return ngwafLists, 0, nil
 	}
 
 	importCount := 0
@@ -217,13 +349,13 @@ func importNGWAFAccountLists(client *fastly.Client, rootBody *hclwrite.Body) (*l
 
 			// Set the Terraform resource type and name
 			listImportBody.SetAttributeTraversal("to", hcl.Traversal{
-				hcl.TraverseRoot{Name: "fastly_ngwaf_account_list"},
+				hcl.TraverseRoot{Name: resourceType},
 				hcl.TraverseAttr{Name: tfListResourceName},
 			})
 			rootBody.AppendNewline()
 			importCount++
 
-			fmt.Printf("  Added import for NGWAF account list: %s (ID: %s) as fastly_ngwaf_account_list.%s\n", list.Name, list.ListID, tfListResourceName)
+			fmt.Printf("  Added import for NGWAF account list: %s (ID: %s) as %s.%s\n", list.Name, list.ListID, resourceType, tfListResourceName)
 		}
 	}
 
@@ -242,6 +374,12 @@ func importNGWAFAccountRules(client *fastly.Client, rootBody *hclwrite.Body) (*r
 	if err != nil {
 		log.Printf("Error listing NGWAF account rules: %v. Skipping NGWAF rule imports.", err)
 		return nil, 0, err
+	}
+
+	resourceType := rt("ngwaf_account_rule")
+	if resourceType == "" {
+		fmt.Printf("Skipping NGWAF account rule imports: not yet mapped for the %s provider.\n", activeProvider)
+		return ngwafRules, 0, nil
 	}
 
 	importCount := 0
@@ -271,13 +409,13 @@ func importNGWAFAccountRules(client *fastly.Client, rootBody *hclwrite.Body) (*r
 
 			// Set the Terraform resource type and name
 			ruleImportBody.SetAttributeTraversal("to", hcl.Traversal{
-				hcl.TraverseRoot{Name: "fastly_ngwaf_account_rule"},
+				hcl.TraverseRoot{Name: resourceType},
 				hcl.TraverseAttr{Name: tfRuleResourceName},
 			})
 			rootBody.AppendNewline()
 			importCount++
 
-			fmt.Printf("  Added import for NGWAF account rule: %s (ID: %s) as fastly_ngwaf_account_rule.%s\n", rule.Description, rule.RuleID, tfRuleResourceName)
+			fmt.Printf("  Added import for NGWAF account rule: %s (ID: %s) as %s.%s\n", rule.Description, rule.RuleID, resourceType, tfRuleResourceName)
 		}
 	}
 
@@ -296,6 +434,12 @@ func importNGWAFAccountSignals(client *fastly.Client, rootBody *hclwrite.Body) (
 	if err != nil {
 		log.Printf("Error listing NGWAF account signals: %v. Skipping NGWAF signal imports.", err)
 		return nil, 0, err
+	}
+
+	resourceType := rt("ngwaf_account_signal")
+	if resourceType == "" {
+		fmt.Printf("Skipping NGWAF account signal imports: not yet mapped for the %s provider.\n", activeProvider)
+		return ngwafSignals, 0, nil
 	}
 
 	importCount := 0
@@ -325,13 +469,13 @@ func importNGWAFAccountSignals(client *fastly.Client, rootBody *hclwrite.Body) (
 
 			// Set the Terraform resource type and name
 			signalImportBody.SetAttributeTraversal("to", hcl.Traversal{
-				hcl.TraverseRoot{Name: "fastly_ngwaf_account_signal"},
+				hcl.TraverseRoot{Name: resourceType},
 				hcl.TraverseAttr{Name: tfSignalResourceName},
 			})
 			rootBody.AppendNewline()
 			importCount++
 
-			fmt.Printf("  Added import for NGWAF account signal: %s (ID: %s) as fastly_ngwaf_account_signal.%s\n", signal.Name, signal.SignalID, tfSignalResourceName)
+			fmt.Printf("  Added import for NGWAF account signal: %s (ID: %s) as %s.%s\n", signal.Name, signal.SignalID, resourceType, tfSignalResourceName)
 		}
 	}
 
@@ -346,6 +490,12 @@ func importConfigStores(client *fastly.Client, rootBody *hclwrite.Body) (int, er
 	if err != nil {
 		log.Printf("Error listing Config Stores: %v. Skipping Config Store imports.", err)
 		return 0, err
+	}
+
+	resourceType := rt("configstore")
+	if resourceType == "" {
+		fmt.Printf("Skipping Config Store imports: not yet mapped for the %s provider.\n", activeProvider)
+		return 0, nil
 	}
 
 	importCount := 0
@@ -375,13 +525,13 @@ func importConfigStores(client *fastly.Client, rootBody *hclwrite.Body) (int, er
 
 			// Set the Terraform resource type and name
 			storeImportBody.SetAttributeTraversal("to", hcl.Traversal{
-				hcl.TraverseRoot{Name: "fastly_configstore"},
+				hcl.TraverseRoot{Name: resourceType},
 				hcl.TraverseAttr{Name: tfStoreResourceName},
 			})
 			rootBody.AppendNewline()
 			importCount++
 
-			fmt.Printf("  Added import for Config Store: %s (ID: %s) as fastly_configstore.%s\n", store.Name, store.StoreID, tfStoreResourceName)
+			fmt.Printf("  Added import for Config Store: %s (ID: %s) as %s.%s\n", store.Name, store.StoreID, resourceType, tfStoreResourceName)
 		}
 	}
 
@@ -396,6 +546,12 @@ func importKVStores(client *fastly.Client, rootBody *hclwrite.Body) (int, error)
 	if err != nil {
 		log.Printf("Error listing KV Stores: %v. Skipping KV Store imports.", err)
 		return 0, err
+	}
+
+	resourceType := rt("kvstore")
+	if resourceType == "" {
+		fmt.Printf("Skipping KV Store imports: not yet mapped for the %s provider.\n", activeProvider)
+		return 0, nil
 	}
 
 	importCount := 0
@@ -425,13 +581,13 @@ func importKVStores(client *fastly.Client, rootBody *hclwrite.Body) (int, error)
 
 			// Set the Terraform resource type and name
 			storeImportBody.SetAttributeTraversal("to", hcl.Traversal{
-				hcl.TraverseRoot{Name: "fastly_kvstore"},
+				hcl.TraverseRoot{Name: resourceType},
 				hcl.TraverseAttr{Name: tfStoreResourceName},
 			})
 			rootBody.AppendNewline()
 			importCount++
 
-			fmt.Printf("  Added import for KV Store: %s (ID: %s) as fastly_kvstore.%s\n", store.Name, store.StoreID, tfStoreResourceName)
+			fmt.Printf("  Added import for KV Store: %s (ID: %s) as %s.%s\n", store.Name, store.StoreID, resourceType, tfStoreResourceName)
 		}
 	}
 
@@ -446,6 +602,12 @@ func importSecretStores(client *fastly.Client, rootBody *hclwrite.Body) (int, er
 	if err != nil {
 		log.Printf("Error listing Secret Stores: %v. Skipping Secret Store imports.", err)
 		return 0, err
+	}
+
+	resourceType := rt("secretstore")
+	if resourceType == "" {
+		fmt.Printf("Skipping Secret Store imports: not yet mapped for the %s provider.\n", activeProvider)
+		return 0, nil
 	}
 
 	importCount := 0
@@ -475,13 +637,13 @@ func importSecretStores(client *fastly.Client, rootBody *hclwrite.Body) (int, er
 
 			// Set the Terraform resource type and name
 			storeImportBody.SetAttributeTraversal("to", hcl.Traversal{
-				hcl.TraverseRoot{Name: "fastly_secretstore"},
+				hcl.TraverseRoot{Name: resourceType},
 				hcl.TraverseAttr{Name: tfStoreResourceName},
 			})
 			rootBody.AppendNewline()
 			importCount++
 
-			fmt.Printf("  Added import for Secret Store: %s (ID: %s) as fastly_secretstore.%s\n", store.Name, store.StoreID, tfStoreResourceName)
+			fmt.Printf("  Added import for Secret Store: %s (ID: %s) as %s.%s\n", store.Name, store.StoreID, resourceType, tfStoreResourceName)
 		}
 	}
 
@@ -522,6 +684,12 @@ func importObjectStorageAccessKeys(client *fastly.Client, rootBody *hclwrite.Bod
 		return 0, err
 	}
 
+	resourceType := rt("object_storage_access_keys")
+	if resourceType == "" {
+		fmt.Printf("Skipping Object Storage access key imports: not yet mapped for the %s provider.\n", activeProvider)
+		return 0, nil
+	}
+
 	importCount := 0
 	if len(accessKeysResponse.Data) == 0 {
 		fmt.Println("No Object Storage access keys found for this account.")
@@ -544,13 +712,13 @@ func importObjectStorageAccessKeys(client *fastly.Client, rootBody *hclwrite.Bod
 
 			// Set the Terraform resource type and name
 			accessKeyImportBody.SetAttributeTraversal("to", hcl.Traversal{
-				hcl.TraverseRoot{Name: "fastly_object_storage_access_keys"},
+				hcl.TraverseRoot{Name: resourceType},
 				hcl.TraverseAttr{Name: tfAccessKeyResourceName},
 			})
 			rootBody.AppendNewline()
 			importCount++
 
-			fmt.Printf("  Added import for Object Storage access key: %s (ID: %s) as fastly_object_storage_access_keys.%s\n", accessKey.Description, accessKey.AccessKeyID, tfAccessKeyResourceName)
+			fmt.Printf("  Added import for Object Storage access key: %s (ID: %s) as %s.%s\n", accessKey.Description, accessKey.AccessKeyID, resourceType, tfAccessKeyResourceName)
 		}
 	}
 
@@ -565,6 +733,12 @@ func importTLSSubscriptions(client *fastly.Client, rootBody *hclwrite.Body) (int
 	if err != nil {
 		log.Printf("Error listing TLS subscriptions: %v. Skipping TLS subscription imports.", err)
 		return 0, err
+	}
+
+	resourceType := rt("tls_subscription")
+	if resourceType == "" {
+		fmt.Printf("Skipping TLS subscription imports: not yet mapped for the %s provider.\n", activeProvider)
+		return 0, nil
 	}
 
 	importCount := 0
@@ -589,13 +763,13 @@ func importTLSSubscriptions(client *fastly.Client, rootBody *hclwrite.Body) (int
 
 			// Set the Terraform resource type and name
 			subscriptionImportBody.SetAttributeTraversal("to", hcl.Traversal{
-				hcl.TraverseRoot{Name: "fastly_tls_subscription"},
+				hcl.TraverseRoot{Name: resourceType},
 				hcl.TraverseAttr{Name: tfSubscriptionResourceName},
 			})
 			rootBody.AppendNewline()
 			importCount++
 
-			fmt.Printf("  Added import for TLS subscription: %s as fastly_tls_subscription.%s\n", subscription.ID, tfSubscriptionResourceName)
+			fmt.Printf("  Added import for TLS subscription: %s as %s.%s\n", subscription.ID, resourceType, tfSubscriptionResourceName)
 		}
 	}
 
@@ -610,6 +784,12 @@ func importTLSActivations(client *fastly.Client, rootBody *hclwrite.Body) (int, 
 	if err != nil {
 		log.Printf("Error listing TLS activations: %v. Skipping TLS activation imports.", err)
 		return 0, err
+	}
+
+	resourceType := rt("tls_activation")
+	if resourceType == "" {
+		fmt.Printf("Skipping TLS activation imports: not yet mapped for the %s provider.\n", activeProvider)
+		return 0, nil
 	}
 
 	importCount := 0
@@ -645,13 +825,13 @@ func importTLSActivations(client *fastly.Client, rootBody *hclwrite.Body) (int, 
 
 			// Set the Terraform resource type and name
 			activationImportBody.SetAttributeTraversal("to", hcl.Traversal{
-				hcl.TraverseRoot{Name: "fastly_tls_activation"},
+				hcl.TraverseRoot{Name: resourceType},
 				hcl.TraverseAttr{Name: tfActivationResourceName},
 			})
 			rootBody.AppendNewline()
 			importCount++
 
-			fmt.Printf("  Added import for TLS activation: %s as fastly_tls_activation.%s\n", activation.ID, tfActivationResourceName)
+			fmt.Printf("  Added import for TLS activation: %s as %s.%s\n", activation.ID, resourceType, tfActivationResourceName)
 		}
 	}
 
@@ -666,6 +846,12 @@ func importTLSCertificates(client *fastly.Client, rootBody *hclwrite.Body) (int,
 	if err != nil {
 		log.Printf("Error listing TLS certificates: %v. Skipping TLS certificate imports.", err)
 		return 0, err
+	}
+
+	resourceType := rt("tls_certificate")
+	if resourceType == "" {
+		fmt.Printf("Skipping TLS certificate imports: not yet mapped for the %s provider.\n", activeProvider)
+		return 0, nil
 	}
 
 	importCount := 0
@@ -690,13 +876,13 @@ func importTLSCertificates(client *fastly.Client, rootBody *hclwrite.Body) (int,
 
 			// Set the Terraform resource type and name
 			certificateImportBody.SetAttributeTraversal("to", hcl.Traversal{
-				hcl.TraverseRoot{Name: "fastly_tls_certificate"},
+				hcl.TraverseRoot{Name: resourceType},
 				hcl.TraverseAttr{Name: tfCertificateResourceName},
 			})
 			rootBody.AppendNewline()
 			importCount++
 
-			fmt.Printf("  Added import for TLS certificate: %s as fastly_tls_certificate.%s\n", certificate.ID, tfCertificateResourceName)
+			fmt.Printf("  Added import for TLS certificate: %s as %s.%s\n", certificate.ID, resourceType, tfCertificateResourceName)
 		}
 	}
 
@@ -711,6 +897,12 @@ func importTLSConfigurations(client *fastly.Client, rootBody *hclwrite.Body) (in
 	if err != nil {
 		log.Printf("Error listing TLS configurations: %v. Skipping TLS configuration imports.", err)
 		return 0, err
+	}
+
+	resourceType := rt("tls_configuration")
+	if resourceType == "" {
+		fmt.Printf("Skipping TLS configuration imports: not yet mapped for the %s provider.\n", activeProvider)
+		return 0, nil
 	}
 
 	importCount := 0
@@ -735,13 +927,13 @@ func importTLSConfigurations(client *fastly.Client, rootBody *hclwrite.Body) (in
 
 			// Set the Terraform resource type and name
 			configurationImportBody.SetAttributeTraversal("to", hcl.Traversal{
-				hcl.TraverseRoot{Name: "fastly_tls_configuration"},
+				hcl.TraverseRoot{Name: resourceType},
 				hcl.TraverseAttr{Name: tfConfigurationResourceName},
 			})
 			rootBody.AppendNewline()
 			importCount++
 
-			fmt.Printf("  Added import for TLS configuration: %s as fastly_tls_configuration.%s\n", configuration.ID, tfConfigurationResourceName)
+			fmt.Printf("  Added import for TLS configuration: %s as %s.%s\n", configuration.ID, resourceType, tfConfigurationResourceName)
 		}
 	}
 
@@ -756,6 +948,12 @@ func importTLSPrivateKeys(client *fastly.Client, rootBody *hclwrite.Body) (int, 
 	if err != nil {
 		log.Printf("Error listing TLS private keys: %v. Skipping TLS private key imports.", err)
 		return 0, err
+	}
+
+	resourceType := rt("tls_private_key")
+	if resourceType == "" {
+		fmt.Printf("Skipping TLS private key imports: not yet mapped for the %s provider.\n", activeProvider)
+		return 0, nil
 	}
 
 	importCount := 0
@@ -780,13 +978,13 @@ func importTLSPrivateKeys(client *fastly.Client, rootBody *hclwrite.Body) (int, 
 
 			// Set the Terraform resource type and name
 			privateKeyImportBody.SetAttributeTraversal("to", hcl.Traversal{
-				hcl.TraverseRoot{Name: "fastly_tls_private_key"},
+				hcl.TraverseRoot{Name: resourceType},
 				hcl.TraverseAttr{Name: tfPrivateKeyResourceName},
 			})
 			rootBody.AppendNewline()
 			importCount++
 
-			fmt.Printf("  Added import for TLS private key: %s as fastly_tls_private_key.%s\n", privateKey.ID, tfPrivateKeyResourceName)
+			fmt.Printf("  Added import for TLS private key: %s as %s.%s\n", privateKey.ID, resourceType, tfPrivateKeyResourceName)
 		}
 	}
 
@@ -801,6 +999,12 @@ func importUsers(client *fastly.Client, rootBody *hclwrite.Body) (int, error) {
 	if err != nil {
 		log.Printf("Error listing users: %v. Skipping user imports.", err)
 		return 0, err
+	}
+
+	resourceType := rt("user")
+	if resourceType == "" {
+		fmt.Printf("Skipping user imports: not yet mapped for the %s provider.\n", activeProvider)
+		return 0, nil
 	}
 
 	importCount := 0
@@ -838,13 +1042,13 @@ func importUsers(client *fastly.Client, rootBody *hclwrite.Body) (int, error) {
 			userImportBody.SetAttributeValue("id", cty.StringVal(userID))
 
 			userImportBody.SetAttributeTraversal("to", hcl.Traversal{
-				hcl.TraverseRoot{Name: "fastly_user"},
+				hcl.TraverseRoot{Name: resourceType},
 				hcl.TraverseAttr{Name: tfUserResourceName},
 			})
 			rootBody.AppendNewline()
 			importCount++
 
-			fmt.Printf("  Added import for user: %s (ID: %s) as fastly_user.%s\n", userName, userID, tfUserResourceName)
+			fmt.Printf("  Added import for user: %s (ID: %s) as %s.%s\n", userName, userID, resourceType, tfUserResourceName)
 		}
 	}
 
@@ -859,6 +1063,12 @@ func importServiceAuthorizations(client *fastly.Client, rootBody *hclwrite.Body)
 	if err != nil {
 		log.Printf("Error listing service authorizations: %v. Skipping service authorization imports.", err)
 		return 0, err
+	}
+
+	resourceType := rt("service_authorization")
+	if resourceType == "" {
+		fmt.Printf("Skipping service authorization imports: not yet mapped for the %s provider.\n", activeProvider)
+		return 0, nil
 	}
 
 	importCount := 0
@@ -883,7 +1093,7 @@ func importServiceAuthorizations(client *fastly.Client, rootBody *hclwrite.Body)
 			serviceAuthImportBody.SetAttributeValue("id", cty.StringVal(serviceAuthID))
 
 			serviceAuthImportBody.SetAttributeTraversal("to", hcl.Traversal{
-				hcl.TraverseRoot{Name: "fastly_service_authorization"},
+				hcl.TraverseRoot{Name: resourceType},
 				hcl.TraverseAttr{Name: tfServiceAuthResourceName},
 			})
 			rootBody.AppendNewline()
@@ -898,7 +1108,7 @@ func importServiceAuthorizations(client *fastly.Client, rootBody *hclwrite.Body)
 				userInfo = fmt.Sprintf("User: %s", serviceAuth.User.ID)
 			}
 
-			fmt.Printf("  Added import for service authorization: %s (%s, %s) as fastly_service_authorization.%s\n", serviceAuthID, serviceInfo, userInfo, tfServiceAuthResourceName)
+			fmt.Printf("  Added import for service authorization: %s (%s, %s) as %s.%s\n", serviceAuthID, serviceInfo, userInfo, resourceType, tfServiceAuthResourceName)
 		}
 	}
 
@@ -911,6 +1121,12 @@ func importNGWAFWorkspaceLists(client *fastly.Client, rootBody *hclwrite.Body, n
 
 	if ngwafWorkspaces == nil || len(ngwafWorkspaces.Data) == 0 {
 		fmt.Println("No workspaces available for workspace-scoped list imports.")
+		return 0, nil
+	}
+
+	resourceType := rt("ngwaf_workspace_list")
+	if resourceType == "" {
+		fmt.Printf("Skipping NGWAF workspace list imports: not yet mapped for the %s provider.\n", activeProvider)
 		return 0, nil
 	}
 
@@ -962,13 +1178,13 @@ func importNGWAFWorkspaceLists(client *fastly.Client, rootBody *hclwrite.Body, n
 			listImportBody.SetAttributeValue("id", cty.StringVal(importID))
 
 			listImportBody.SetAttributeTraversal("to", hcl.Traversal{
-				hcl.TraverseRoot{Name: "fastly_ngwaf_workspace_list"},
+				hcl.TraverseRoot{Name: resourceType},
 				hcl.TraverseAttr{Name: tfListResourceName},
 			})
 			rootBody.AppendNewline()
 			importCount++
 
-			fmt.Printf("    Added import for NGWAF workspace list: %s (ID: %s) as fastly_ngwaf_workspace_list.%s\n", list.Name, importID, tfListResourceName)
+			fmt.Printf("    Added import for NGWAF workspace list: %s (ID: %s) as %s.%s\n", list.Name, importID, resourceType, tfListResourceName)
 		}
 	}
 
@@ -981,6 +1197,12 @@ func importNGWAFWorkspaceRules(client *fastly.Client, rootBody *hclwrite.Body, n
 
 	if ngwafWorkspaces == nil || len(ngwafWorkspaces.Data) == 0 {
 		fmt.Println("No workspaces available for workspace-scoped rule imports.")
+		return 0, nil
+	}
+
+	resourceType := rt("ngwaf_workspace_rule")
+	if resourceType == "" {
+		fmt.Printf("Skipping NGWAF workspace rule imports: not yet mapped for the %s provider.\n", activeProvider)
 		return 0, nil
 	}
 
@@ -1032,13 +1254,13 @@ func importNGWAFWorkspaceRules(client *fastly.Client, rootBody *hclwrite.Body, n
 			ruleImportBody.SetAttributeValue("id", cty.StringVal(importID))
 
 			ruleImportBody.SetAttributeTraversal("to", hcl.Traversal{
-				hcl.TraverseRoot{Name: "fastly_ngwaf_workspace_rule"},
+				hcl.TraverseRoot{Name: resourceType},
 				hcl.TraverseAttr{Name: tfRuleResourceName},
 			})
 			rootBody.AppendNewline()
 			importCount++
 
-			fmt.Printf("    Added import for NGWAF workspace rule: %s (ID: %s) as fastly_ngwaf_workspace_rule.%s\n", rule.Description, importID, tfRuleResourceName)
+			fmt.Printf("    Added import for NGWAF workspace rule: %s (ID: %s) as %s.%s\n", rule.Description, importID, resourceType, tfRuleResourceName)
 		}
 	}
 
@@ -1051,6 +1273,12 @@ func importNGWAFWorkspaceSignals(client *fastly.Client, rootBody *hclwrite.Body,
 
 	if ngwafWorkspaces == nil || len(ngwafWorkspaces.Data) == 0 {
 		fmt.Println("No workspaces available for workspace-scoped signal imports.")
+		return 0, nil
+	}
+
+	resourceType := rt("ngwaf_workspace_signal")
+	if resourceType == "" {
+		fmt.Printf("Skipping NGWAF workspace signal imports: not yet mapped for the %s provider.\n", activeProvider)
 		return 0, nil
 	}
 
@@ -1102,13 +1330,13 @@ func importNGWAFWorkspaceSignals(client *fastly.Client, rootBody *hclwrite.Body,
 			signalImportBody.SetAttributeValue("id", cty.StringVal(importID))
 
 			signalImportBody.SetAttributeTraversal("to", hcl.Traversal{
-				hcl.TraverseRoot{Name: "fastly_ngwaf_workspace_signal"},
+				hcl.TraverseRoot{Name: resourceType},
 				hcl.TraverseAttr{Name: tfSignalResourceName},
 			})
 			rootBody.AppendNewline()
 			importCount++
 
-			fmt.Printf("    Added import for NGWAF workspace signal: %s (ID: %s) as fastly_ngwaf_workspace_signal.%s\n", signal.Name, importID, tfSignalResourceName)
+			fmt.Printf("    Added import for NGWAF workspace signal: %s (ID: %s) as %s.%s\n", signal.Name, importID, resourceType, tfSignalResourceName)
 		}
 	}
 
@@ -1131,9 +1359,12 @@ func importNGWAFWorkspaceScopedResources(client *fastly.Client, rootBody *hclwri
 			fmt.Printf("  Processing alerts for workspace: %s (ID: %s)\n", workspace.Name, workspace.WorkspaceID)
 
 			// Datadog alerts
+			datadogResourceType := rt("ngwaf_alert_datadog")
 			datadogAlerts, err := datadog.List(context.Background(), client, &datadog.ListInput{WorkspaceID: &workspace.WorkspaceID})
 			if err != nil {
 				log.Printf("Error listing NGWAF workspace datadog alerts for workspace %s: %v", workspace.WorkspaceID, err)
+			} else if datadogResourceType == "" && len(datadogAlerts.Data) > 0 {
+				fmt.Printf("    Skipping %d datadog alert(s): not yet mapped for the %s provider.\n", len(datadogAlerts.Data), activeProvider)
 			} else if len(datadogAlerts.Data) > 0 {
 				fmt.Printf("    Found %d datadog alert(s)\n", len(datadogAlerts.Data))
 				for _, alert := range datadogAlerts.Data {
@@ -1157,20 +1388,23 @@ func importNGWAFWorkspaceScopedResources(client *fastly.Client, rootBody *hclwri
 					alertImportBody.SetAttributeValue("id", cty.StringVal(importID))
 
 					alertImportBody.SetAttributeTraversal("to", hcl.Traversal{
-						hcl.TraverseRoot{Name: "fastly_ngwaf_alert_datadog_integration"},
+						hcl.TraverseRoot{Name: datadogResourceType},
 						hcl.TraverseAttr{Name: tfAlertResourceName},
 					})
 					rootBody.AppendNewline()
 					importCount++
 
-					fmt.Printf("      Added import for NGWAF datadog alert: %s (ID: %s) as fastly_ngwaf_alert_datadog_integration.%s\n", alert.Description, importID, tfAlertResourceName)
+					fmt.Printf("      Added import for NGWAF datadog alert: %s (ID: %s) as %s.%s\n", alert.Description, importID, datadogResourceType, tfAlertResourceName)
 				}
 			}
 
 			// Jira alerts
+			jiraResourceType := rt("ngwaf_alert_jira")
 			jiraAlerts, err := jira.List(context.Background(), client, &jira.ListInput{WorkspaceID: &workspace.WorkspaceID})
 			if err != nil {
 				log.Printf("Error listing NGWAF workspace jira alerts for workspace %s: %v", workspace.WorkspaceID, err)
+			} else if jiraResourceType == "" && len(jiraAlerts.Data) > 0 {
+				fmt.Printf("    Skipping %d jira alert(s): not yet mapped for the %s provider.\n", len(jiraAlerts.Data), activeProvider)
 			} else if len(jiraAlerts.Data) > 0 {
 				fmt.Printf("    Found %d jira alert(s)\n", len(jiraAlerts.Data))
 				for _, alert := range jiraAlerts.Data {
@@ -1193,20 +1427,23 @@ func importNGWAFWorkspaceScopedResources(client *fastly.Client, rootBody *hclwri
 					alertImportBody.SetAttributeValue("id", cty.StringVal(importID))
 
 					alertImportBody.SetAttributeTraversal("to", hcl.Traversal{
-						hcl.TraverseRoot{Name: "fastly_ngwaf_alert_jira_integration"},
+						hcl.TraverseRoot{Name: jiraResourceType},
 						hcl.TraverseAttr{Name: tfAlertResourceName},
 					})
 					rootBody.AppendNewline()
 					importCount++
 
-					fmt.Printf("      Added import for NGWAF jira alert: %s (ID: %s) as fastly_ngwaf_alert_jira_integration.%s\n", alert.Description, importID, tfAlertResourceName)
+					fmt.Printf("      Added import for NGWAF jira alert: %s (ID: %s) as %s.%s\n", alert.Description, importID, jiraResourceType, tfAlertResourceName)
 				}
 			}
 
 			// Mailing list alerts
+			mailinglistResourceType := rt("ngwaf_alert_mailing_list")
 			mailinglistAlerts, err := mailinglist.List(context.Background(), client, &mailinglist.ListInput{WorkspaceID: &workspace.WorkspaceID})
 			if err != nil {
 				log.Printf("Error listing NGWAF workspace mailing list alerts for workspace %s: %v", workspace.WorkspaceID, err)
+			} else if mailinglistResourceType == "" && len(mailinglistAlerts.Data) > 0 {
+				fmt.Printf("    Skipping %d mailing list alert(s): not yet mapped for the %s provider.\n", len(mailinglistAlerts.Data), activeProvider)
 			} else if len(mailinglistAlerts.Data) > 0 {
 				fmt.Printf("    Found %d mailing list alert(s)\n", len(mailinglistAlerts.Data))
 				for _, alert := range mailinglistAlerts.Data {
@@ -1229,20 +1466,23 @@ func importNGWAFWorkspaceScopedResources(client *fastly.Client, rootBody *hclwri
 					alertImportBody.SetAttributeValue("id", cty.StringVal(importID))
 
 					alertImportBody.SetAttributeTraversal("to", hcl.Traversal{
-						hcl.TraverseRoot{Name: "fastly_ngwaf_alert_mailing_list_integration"},
+						hcl.TraverseRoot{Name: mailinglistResourceType},
 						hcl.TraverseAttr{Name: tfAlertResourceName},
 					})
 					rootBody.AppendNewline()
 					importCount++
 
-					fmt.Printf("      Added import for NGWAF mailing list alert: %s (ID: %s) as fastly_ngwaf_alert_mailing_list_integration.%s\n", alert.Description, importID, tfAlertResourceName)
+					fmt.Printf("      Added import for NGWAF mailing list alert: %s (ID: %s) as %s.%s\n", alert.Description, importID, mailinglistResourceType, tfAlertResourceName)
 				}
 			}
 
 			// Microsoft Teams alerts
+			microsoftteamsResourceType := rt("ngwaf_alert_microsoft_teams")
 			microsoftteamsAlerts, err := microsoftteams.List(context.Background(), client, &microsoftteams.ListInput{WorkspaceID: &workspace.WorkspaceID})
 			if err != nil {
 				log.Printf("Error listing NGWAF workspace microsoft teams alerts for workspace %s: %v", workspace.WorkspaceID, err)
+			} else if microsoftteamsResourceType == "" && len(microsoftteamsAlerts.Data) > 0 {
+				fmt.Printf("    Skipping %d microsoft teams alert(s): not yet mapped for the %s provider.\n", len(microsoftteamsAlerts.Data), activeProvider)
 			} else if len(microsoftteamsAlerts.Data) > 0 {
 				fmt.Printf("    Found %d microsoft teams alert(s)\n", len(microsoftteamsAlerts.Data))
 				for _, alert := range microsoftteamsAlerts.Data {
@@ -1265,20 +1505,23 @@ func importNGWAFWorkspaceScopedResources(client *fastly.Client, rootBody *hclwri
 					alertImportBody.SetAttributeValue("id", cty.StringVal(importID))
 
 					alertImportBody.SetAttributeTraversal("to", hcl.Traversal{
-						hcl.TraverseRoot{Name: "fastly_ngwaf_alert_microsoft_teams_integration"},
+						hcl.TraverseRoot{Name: microsoftteamsResourceType},
 						hcl.TraverseAttr{Name: tfAlertResourceName},
 					})
 					rootBody.AppendNewline()
 					importCount++
 
-					fmt.Printf("      Added import for NGWAF microsoft teams alert: %s (ID: %s) as fastly_ngwaf_alert_microsoft_teams_integration.%s\n", alert.Description, importID, tfAlertResourceName)
+					fmt.Printf("      Added import for NGWAF microsoft teams alert: %s (ID: %s) as %s.%s\n", alert.Description, importID, microsoftteamsResourceType, tfAlertResourceName)
 				}
 			}
 
 			// Opsgenie alerts
+			opsgenieResourceType := rt("ngwaf_alert_opsgenie")
 			opsgenieAlerts, err := opsgenie.List(context.Background(), client, &opsgenie.ListInput{WorkspaceID: &workspace.WorkspaceID})
 			if err != nil {
 				log.Printf("Error listing NGWAF workspace opsgenie alerts for workspace %s: %v", workspace.WorkspaceID, err)
+			} else if opsgenieResourceType == "" && len(opsgenieAlerts.Data) > 0 {
+				fmt.Printf("    Skipping %d opsgenie alert(s): not yet mapped for the %s provider.\n", len(opsgenieAlerts.Data), activeProvider)
 			} else if len(opsgenieAlerts.Data) > 0 {
 				fmt.Printf("    Found %d opsgenie alert(s)\n", len(opsgenieAlerts.Data))
 				for _, alert := range opsgenieAlerts.Data {
@@ -1301,20 +1544,23 @@ func importNGWAFWorkspaceScopedResources(client *fastly.Client, rootBody *hclwri
 					alertImportBody.SetAttributeValue("id", cty.StringVal(importID))
 
 					alertImportBody.SetAttributeTraversal("to", hcl.Traversal{
-						hcl.TraverseRoot{Name: "fastly_ngwaf_alert_opsgenie_integration"},
+						hcl.TraverseRoot{Name: opsgenieResourceType},
 						hcl.TraverseAttr{Name: tfAlertResourceName},
 					})
 					rootBody.AppendNewline()
 					importCount++
 
-					fmt.Printf("      Added import for NGWAF opsgenie alert: %s (ID: %s) as fastly_ngwaf_alert_opsgenie_integration.%s\n", alert.Description, importID, tfAlertResourceName)
+					fmt.Printf("      Added import for NGWAF opsgenie alert: %s (ID: %s) as %s.%s\n", alert.Description, importID, opsgenieResourceType, tfAlertResourceName)
 				}
 			}
 
 			// PagerDuty alerts
+			pagerdutyResourceType := rt("ngwaf_alert_pagerduty")
 			pagerdutyAlerts, err := pagerduty.List(context.Background(), client, &pagerduty.ListInput{WorkspaceID: &workspace.WorkspaceID})
 			if err != nil {
 				log.Printf("Error listing NGWAF workspace pagerduty alerts for workspace %s: %v", workspace.WorkspaceID, err)
+			} else if pagerdutyResourceType == "" && len(pagerdutyAlerts.Data) > 0 {
+				fmt.Printf("    Skipping %d pagerduty alert(s): not yet mapped for the %s provider.\n", len(pagerdutyAlerts.Data), activeProvider)
 			} else if len(pagerdutyAlerts.Data) > 0 {
 				fmt.Printf("    Found %d pagerduty alert(s)\n", len(pagerdutyAlerts.Data))
 				for _, alert := range pagerdutyAlerts.Data {
@@ -1337,20 +1583,23 @@ func importNGWAFWorkspaceScopedResources(client *fastly.Client, rootBody *hclwri
 					alertImportBody.SetAttributeValue("id", cty.StringVal(importID))
 
 					alertImportBody.SetAttributeTraversal("to", hcl.Traversal{
-						hcl.TraverseRoot{Name: "fastly_ngwaf_alert_pagerduty_integration"},
+						hcl.TraverseRoot{Name: pagerdutyResourceType},
 						hcl.TraverseAttr{Name: tfAlertResourceName},
 					})
 					rootBody.AppendNewline()
 					importCount++
 
-					fmt.Printf("      Added import for NGWAF pagerduty alert: %s (ID: %s) as fastly_ngwaf_alert_pagerduty_integration.%s\n", alert.Description, importID, tfAlertResourceName)
+					fmt.Printf("      Added import for NGWAF pagerduty alert: %s (ID: %s) as %s.%s\n", alert.Description, importID, pagerdutyResourceType, tfAlertResourceName)
 				}
 			}
 
 			// Slack alerts
+			slackResourceType := rt("ngwaf_alert_slack")
 			slackAlerts, err := slack.List(context.Background(), client, &slack.ListInput{WorkspaceID: &workspace.WorkspaceID})
 			if err != nil {
 				log.Printf("Error listing NGWAF workspace slack alerts for workspace %s: %v", workspace.WorkspaceID, err)
+			} else if slackResourceType == "" && len(slackAlerts.Data) > 0 {
+				fmt.Printf("    Skipping %d slack alert(s): not yet mapped for the %s provider.\n", len(slackAlerts.Data), activeProvider)
 			} else if len(slackAlerts.Data) > 0 {
 				fmt.Printf("    Found %d slack alert(s)\n", len(slackAlerts.Data))
 				for _, alert := range slackAlerts.Data {
@@ -1373,20 +1622,23 @@ func importNGWAFWorkspaceScopedResources(client *fastly.Client, rootBody *hclwri
 					alertImportBody.SetAttributeValue("id", cty.StringVal(importID))
 
 					alertImportBody.SetAttributeTraversal("to", hcl.Traversal{
-						hcl.TraverseRoot{Name: "fastly_ngwaf_alert_slack_integration"},
+						hcl.TraverseRoot{Name: slackResourceType},
 						hcl.TraverseAttr{Name: tfAlertResourceName},
 					})
 					rootBody.AppendNewline()
 					importCount++
 
-					fmt.Printf("      Added import for NGWAF slack alert: %s (ID: %s) as fastly_ngwaf_alert_slack_integration.%s\n", alert.Description, importID, tfAlertResourceName)
+					fmt.Printf("      Added import for NGWAF slack alert: %s (ID: %s) as %s.%s\n", alert.Description, importID, slackResourceType, tfAlertResourceName)
 				}
 			}
 
 			// Webhook alerts
+			webhookResourceType := rt("ngwaf_alert_webhook")
 			webhookAlerts, err := webhook.List(context.Background(), client, &webhook.ListInput{WorkspaceID: &workspace.WorkspaceID})
 			if err != nil {
 				log.Printf("Error listing NGWAF workspace webhook alerts for workspace %s: %v", workspace.WorkspaceID, err)
+			} else if webhookResourceType == "" && len(webhookAlerts.Data) > 0 {
+				fmt.Printf("    Skipping %d webhook alert(s): not yet mapped for the %s provider.\n", len(webhookAlerts.Data), activeProvider)
 			} else if len(webhookAlerts.Data) > 0 {
 				fmt.Printf("    Found %d webhook alert(s)\n", len(webhookAlerts.Data))
 				for _, alert := range webhookAlerts.Data {
@@ -1409,20 +1661,23 @@ func importNGWAFWorkspaceScopedResources(client *fastly.Client, rootBody *hclwri
 					alertImportBody.SetAttributeValue("id", cty.StringVal(importID))
 
 					alertImportBody.SetAttributeTraversal("to", hcl.Traversal{
-						hcl.TraverseRoot{Name: "fastly_ngwaf_alert_webhook_integration"},
+						hcl.TraverseRoot{Name: webhookResourceType},
 						hcl.TraverseAttr{Name: tfAlertResourceName},
 					})
 					rootBody.AppendNewline()
 					importCount++
 
-					fmt.Printf("      Added import for NGWAF webhook alert: %s (ID: %s) as fastly_ngwaf_alert_webhook_integration.%s\n", alert.Description, importID, tfAlertResourceName)
+					fmt.Printf("      Added import for NGWAF webhook alert: %s (ID: %s) as %s.%s\n", alert.Description, importID, webhookResourceType, tfAlertResourceName)
 				}
 			}
 
 			// Redactions
+			redactionResourceType := rt("ngwaf_redaction")
 			workspaceRedactions, err := redactions.List(context.Background(), client, &redactions.ListInput{WorkspaceID: &workspace.WorkspaceID})
 			if err != nil {
 				log.Printf("Error listing NGWAF workspace redactions for workspace %s: %v", workspace.WorkspaceID, err)
+			} else if redactionResourceType == "" && len(workspaceRedactions.Data) > 0 {
+				fmt.Printf("    Skipping %d redaction(s): not yet mapped for the %s provider.\n", len(workspaceRedactions.Data), activeProvider)
 			} else if len(workspaceRedactions.Data) > 0 {
 				fmt.Printf("    Found %d redaction(s)\n", len(workspaceRedactions.Data))
 				for _, redaction := range workspaceRedactions.Data {
@@ -1445,20 +1700,23 @@ func importNGWAFWorkspaceScopedResources(client *fastly.Client, rootBody *hclwri
 					redactionImportBody.SetAttributeValue("id", cty.StringVal(importID))
 
 					redactionImportBody.SetAttributeTraversal("to", hcl.Traversal{
-						hcl.TraverseRoot{Name: "fastly_ngwaf_redaction"},
+						hcl.TraverseRoot{Name: redactionResourceType},
 						hcl.TraverseAttr{Name: tfRedactionResourceName},
 					})
 					rootBody.AppendNewline()
 					importCount++
 
-					fmt.Printf("      Added import for NGWAF redaction: %s (ID: %s) as fastly_ngwaf_redaction.%s\n", redaction.Field, importID, tfRedactionResourceName)
+					fmt.Printf("      Added import for NGWAF redaction: %s (ID: %s) as %s.%s\n", redaction.Field, importID, redactionResourceType, tfRedactionResourceName)
 				}
 			}
 
 			// Thresholds
+			thresholdResourceType := rt("ngwaf_thresholds")
 			workspaceThresholds, err := thresholds.List(context.Background(), client, &thresholds.ListInput{WorkspaceID: &workspace.WorkspaceID})
 			if err != nil {
 				log.Printf("Error listing NGWAF workspace thresholds for workspace %s: %v", workspace.WorkspaceID, err)
+			} else if thresholdResourceType == "" && len(workspaceThresholds.Data) > 0 {
+				fmt.Printf("    Skipping %d threshold(s): not yet mapped for the %s provider.\n", len(workspaceThresholds.Data), activeProvider)
 			} else if len(workspaceThresholds.Data) > 0 {
 				fmt.Printf("    Found %d threshold(s)\n", len(workspaceThresholds.Data))
 				for _, threshold := range workspaceThresholds.Data {
@@ -1481,20 +1739,23 @@ func importNGWAFWorkspaceScopedResources(client *fastly.Client, rootBody *hclwri
 					thresholdImportBody.SetAttributeValue("id", cty.StringVal(importID))
 
 					thresholdImportBody.SetAttributeTraversal("to", hcl.Traversal{
-						hcl.TraverseRoot{Name: "fastly_ngwaf_thresholds"},
+						hcl.TraverseRoot{Name: thresholdResourceType},
 						hcl.TraverseAttr{Name: tfThresholdResourceName},
 					})
 					rootBody.AppendNewline()
 					importCount++
 
-					fmt.Printf("      Added import for NGWAF threshold: %s (ID: %s) as fastly_ngwaf_thresholds.%s\n", threshold.Name, importID, tfThresholdResourceName)
+					fmt.Printf("      Added import for NGWAF threshold: %s (ID: %s) as %s.%s\n", threshold.Name, importID, thresholdResourceType, tfThresholdResourceName)
 				}
 			}
 
 			// Virtual Patches
+			virtualPatchResourceType := rt("ngwaf_virtual_patches")
 			workspaceVirtualPatches, err := virtualpatches.List(context.Background(), client, &virtualpatches.ListInput{WorkspaceID: &workspace.WorkspaceID})
 			if err != nil {
 				log.Printf("Error listing NGWAF workspace virtual patches for workspace %s: %v", workspace.WorkspaceID, err)
+			} else if virtualPatchResourceType == "" && len(workspaceVirtualPatches.Data) > 0 {
+				fmt.Printf("    Skipping %d virtual patch(es): not yet mapped for the %s provider.\n", len(workspaceVirtualPatches.Data), activeProvider)
 			} else if len(workspaceVirtualPatches.Data) > 0 {
 				fmt.Printf("    Found %d virtual patch(es)\n", len(workspaceVirtualPatches.Data))
 				for _, virtualPatch := range workspaceVirtualPatches.Data {
@@ -1517,13 +1778,13 @@ func importNGWAFWorkspaceScopedResources(client *fastly.Client, rootBody *hclwri
 					virtualPatchImportBody.SetAttributeValue("id", cty.StringVal(importID))
 
 					virtualPatchImportBody.SetAttributeTraversal("to", hcl.Traversal{
-						hcl.TraverseRoot{Name: "fastly_ngwaf_virtual_patches"},
+						hcl.TraverseRoot{Name: virtualPatchResourceType},
 						hcl.TraverseAttr{Name: tfVirtualPatchResourceName},
 					})
 					rootBody.AppendNewline()
 					importCount++
 
-					fmt.Printf("      Added import for NGWAF virtual patch: %s (ID: %s) as fastly_ngwaf_virtual_patches.%s\n", virtualPatch.Description, importID, tfVirtualPatchResourceName)
+					fmt.Printf("      Added import for NGWAF virtual patch: %s (ID: %s) as %s.%s\n", virtualPatch.Description, importID, virtualPatchResourceType, tfVirtualPatchResourceName)
 				}
 			}
 		}
@@ -1537,6 +1798,7 @@ func main() {
 	var importMode = flag.String("import", "all", "Specify which resources to import: all (default) or ngwaf")
 	var showHelp = flag.Bool("help", false, "Show help information")
 	var vclServiceID = flag.String("vcl-service-id", "", "Specify a single VCL service ID to import (optional, only applicable with -import all)")
+	var providerFlag = flag.String("provider", providerClassic, "Target Terraform provider: classic (default) or beta (fastly-beta explicit resource family)")
 	flag.Usage = func() {
 		fmt.Fprintf(os.Stderr, "Usage: %s [options]\n", os.Args[0])
 		fmt.Fprintf(os.Stderr, "\nfastly-terraformer generates Terraform import blocks for Fastly resources.\n\n")
@@ -1552,6 +1814,7 @@ func main() {
 		fmt.Fprintf(os.Stderr, "  %s -import all                          # Import all resources (explicit)\n", os.Args[0])
 		fmt.Fprintf(os.Stderr, "  %s -import ngwaf                        # Import only NGWAF resources\n", os.Args[0])
 		fmt.Fprintf(os.Stderr, "  %s -vcl-service-id SERVICE_ID           # Import only the specified VCL service (requires -import all)\n", os.Args[0])
+		fmt.Fprintf(os.Stderr, "  %s -provider beta                       # Target the fastly-beta provider's explicit resource family\n", os.Args[0])
 	}
 	flag.Parse()
 
@@ -1559,6 +1822,13 @@ func main() {
 		flag.Usage()
 		return
 	}
+
+	if *providerFlag != providerClassic && *providerFlag != providerBeta {
+		fmt.Fprintf(os.Stderr, "Error: Invalid provider '%s'. Valid options are '%s' or '%s'. Using default '%s'.\n", *providerFlag, providerClassic, providerBeta, providerClassic)
+		*providerFlag = providerClassic
+	}
+	activeProvider = *providerFlag
+	fmt.Printf("Target provider: %s\n", activeProvider)
 
 	// Validate import mode
 	originalMode := *importMode
@@ -1651,28 +1921,36 @@ func main() {
 					tfServiceResourceName = fmt.Sprintf("service_%s", sanitizedIDForName)
 				}
 
-				// Create the import block for the service itself
-				serviceImportBlock := rootBody.AppendNewBlock("import", nil)
-				serviceImportBody := serviceImportBlock.Body()
-				serviceImportBody.SetAttributeValue("id", cty.StringVal(serviceIDValue))
-
-				var tfResourceType string
+				var serviceKind string
 				switch serviceType {
 				case "vcl":
-					tfResourceType = "fastly_service_vcl"
+					serviceKind = "service_vcl"
 				case "wasm":
-					tfResourceType = "fastly_service_compute"
+					serviceKind = "service_compute"
 				default:
-					log.Printf("Warning: Unknown service type '%s' for service ID %s. Defaulting to 'fastly_service_vcl' for import block. Please verify.", serviceType, serviceIDValue)
-					os.Exit(-1)
+					log.Printf("Warning: Unknown service type '%s' for service ID %s. Defaulting to 'service_vcl' mapping. Please verify.", serviceType, serviceIDValue)
+					serviceKind = "service_vcl"
 				}
+				tfResourceType := rt(serviceKind)
 
-				serviceImportBody.SetAttributeTraversal("to", hcl.Traversal{
-					hcl.TraverseRoot{Name: tfResourceType},
-					hcl.TraverseAttr{Name: tfServiceResourceName},
-				})
-				rootBody.AppendNewline()
-				importCount++
+				if activeProvider == providerBeta {
+					// fastly_service_cdn/fastly_service_compute support `terraform query`
+					// under fastly-beta; skip hand-writing an import block for the service
+					// itself and rely on the generated .tfquery.hcl instead.
+					fmt.Printf("Skipping hand-written import for service %s (ID: %s): use `terraform query` (fastly.tfquery.hcl) to discover %s resources instead.\n", serviceName, serviceIDValue, tfResourceType)
+				} else {
+					// Create the import block for the service itself
+					serviceImportBlock := rootBody.AppendNewBlock("import", nil)
+					serviceImportBody := serviceImportBlock.Body()
+					serviceImportBody.SetAttributeValue("id", cty.StringVal(serviceIDValue))
+
+					serviceImportBody.SetAttributeTraversal("to", hcl.Traversal{
+						hcl.TraverseRoot{Name: tfResourceType},
+						hcl.TraverseAttr{Name: tfServiceResourceName},
+					})
+					rootBody.AppendNewline()
+					importCount++
+				}
 
 				if serviceType == "vcl" {
 					fmt.Printf("Processing VCL service: %s (ID: %s) for dynamic snippets...\n", serviceName, serviceIDValue)
@@ -1728,6 +2006,12 @@ func main() {
 
 					if !foundActiveVersion {
 						log.Printf("  Could not determine an active version for service ID %s after all checks. Skipping dynamic snippets.", serviceIDValue)
+						continue
+					}
+
+					dynamicSnippetResourceType := rt("service_dynamic_snippet_content")
+					if dynamicSnippetResourceType == "" {
+						fmt.Printf("  Skipping dynamic snippet imports for service %s: not yet mapped for the %s provider.\n", serviceName, activeProvider)
 						continue
 					}
 
@@ -1793,12 +2077,12 @@ func main() {
 							// Construct the 'to' attribute:
 							// e.g., fastly_service_dynamic_snippet_content.my_snippet_name_sanitized_service_id_sanitized_snippet_id
 							importBody.SetAttributeTraversal("to", hcl.Traversal{
-								hcl.TraverseRoot{Name: "fastly_service_dynamic_snippet_content"},
+								hcl.TraverseRoot{Name: dynamicSnippetResourceType},
 								hcl.TraverseAttr{Name: finalTfResourceName},
 							})
 							rootBody.AppendNewline()
 							importCount++
-							fmt.Printf("    Added import for dynamic snippet: %s (Import ID: %s) as fastly_service_dynamic_snippet_content.%s\n", currentSnippetName, importIDValue, finalTfResourceName)
+							fmt.Printf("    Added import for dynamic snippet: %s (Import ID: %s) as %s.%s\n", currentSnippetName, importIDValue, dynamicSnippetResourceType, finalTfResourceName)
 						}
 					}
 					if dynamicSnippetsFoundCount > 0 {
@@ -1932,6 +2216,15 @@ func main() {
 		}
 
 		fmt.Printf("\nSuccessfully generated %s with %d import block(s).\n", outputPath, importCount)
+
+		if activeProvider == providerBeta {
+			queryPath := "./fastly.tfquery.hcl"
+			if err := writeQueryFile(queryPath, "fastly"); err != nil {
+				log.Printf("Error writing %s: %v", queryPath, err)
+			} else {
+				fmt.Printf("Successfully generated %s with %d `list` block(s). Run `terraform query -generate-config-out=generated.tf` to discover fastly_service_cdn/compute, domains, backends, conditions, VCL, ACLs, and logging endpoints.\n", queryPath, len(queryCoveredResourceTypes))
+			}
+		}
 
 		// --- Summary Sections (for reference) ---
 		if *importMode == "all" && len(services) > 0 {
