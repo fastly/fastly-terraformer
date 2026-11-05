@@ -49,3 +49,4 @@ fastly-terraformer
 # Coverage files
 coverage.out
 coverage.html
+generated.tf.backup
