@@ -50,3 +50,4 @@ fastly-terraformer
 coverage.out
 coverage.html
 generated.tf.backup
+generated-query.tf
