@@ -62,7 +62,7 @@ rengwaf:
 	make clean
 	make ngwaf
 
-rerun-query-ngwaf:
+requery-ngwaf:
 	make clean
 	make query-ngwaf
 

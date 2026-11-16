@@ -3,6 +3,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -715,28 +716,94 @@ func TestRT(t *testing.T) {
 }
 
 // TestWriteQueryFile verifies the generated .tfquery.hcl contains one `list`
-// block per query-covered resource type, referencing the given provider alias.
+// block per requested type, referencing the given provider and limit.
 func TestWriteQueryFile(t *testing.T) {
+	types := queryTypesFor(false, false, false)
 	path := filepath.Join(t.TempDir(), "fastly.tfquery.hcl")
-	if err := writeQueryFile(path, "fastly"); err != nil {
+	if err := writeQueryFile(path, "fastly", types, 1000); err != nil {
 		t.Fatalf("writeQueryFile returned error: %v", err)
 	}
-
 	contents, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatalf("failed to read generated query file: %v", err)
 	}
 	body := string(contents)
-
-	if got := strings.Count(body, "list \""); got != len(queryCoveredResourceTypes) {
-		t.Errorf("got %d `list` blocks, want %d", got, len(queryCoveredResourceTypes))
+	if got := strings.Count(body, "list \""); got != len(types) {
+		t.Errorf("got %d `list` blocks, want %d", got, len(types))
 	}
-	for _, resourceType := range queryCoveredResourceTypes {
+	for _, resourceType := range types {
 		if !strings.Contains(body, "list \""+resourceType+"\"") {
 			t.Errorf("query file missing list block for %s", resourceType)
 		}
 	}
-	if got := strings.Count(body, "provider = fastly"); got != len(queryCoveredResourceTypes) {
-		t.Errorf("got %d provider references, want %d", got, len(queryCoveredResourceTypes))
+	if got := strings.Count(body, "provider = fastly"); got != len(types) {
+		t.Errorf("got %d provider references, want %d", got, len(types))
+	}
+	if got := strings.Count(body, "= 1000"); got != len(types) {
+		t.Errorf("got %d limit attributes, want %d", got, len(types))
+	}
+}
+
+func TestWriteQueryFileNoLimit(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "q.tfquery.hcl")
+	if err := writeQueryFile(path, "fastly", []string{"fastly_ngwaf_workspace"}, 0); err != nil {
+		t.Fatal(err)
+	}
+	contents, _ := os.ReadFile(path)
+	if strings.Contains(string(contents), "limit") {
+		t.Errorf("limit 0 should omit the attribute, got:\n%s", contents)
+	}
+}
+
+func TestQueryTypesFor(t *testing.T) {
+	has := func(types []string, want string) bool { return slices.Contains(types, want) }
+
+	ngwafOnly := queryTypesFor(true, false, false)
+	if has(ngwafOnly, "fastly_service_cdn") {
+		t.Error("-import ngwaf must not include service types")
+	}
+	if !has(ngwafOnly, "fastly_ngwaf_ip_list") || !has(ngwafOnly, "fastly_ngwaf_workspace_request_rule") {
+		t.Error("-import ngwaf must include NGWAF list and rule types")
+	}
+	if has(ngwafOnly, templatedSignalRuleType) {
+		t.Error("templated signal rule must be excluded by default")
+	}
+	if !has(queryTypesFor(true, false, true), templatedSignalRuleType) {
+		t.Error("templated signal rule must be included with the flag")
+	}
+	for _, excluded := range []string{"fastly_ngwaf_workspace_virtual_patch", "fastly_ngwaf_workspace_threshold"} {
+		if has(queryTypesFor(false, false, true), excluded) {
+			t.Errorf("%s must never be a query type", excluded)
+		}
+	}
+	noNGWAF := queryTypesFor(false, true, true)
+	if !has(noNGWAF, "fastly_service_cdn") || len(noNGWAF) != len(queryCoveredResourceTypes) {
+		t.Error("excludeNGWAF must yield service types only")
+	}
+}
+
+func TestQueryCoveredKind(t *testing.T) {
+	defer func(p string) { activeProvider = p }(activeProvider)
+
+	activeProvider = providerClassic
+	if queryCoveredKind("ngwaf_account_list") || importRT("ngwaf_account_list") != "fastly_ngwaf_account_list" {
+		t.Error("classic provider must keep hand-written list imports")
+	}
+
+	activeProvider = providerBeta
+	covered := []string{"ngwaf_account_list", "ngwaf_account_rule", "ngwaf_workspace_list", "ngwaf_workspace_rule",
+		"ngwaf_workspace", "ngwaf_account_signal", "ngwaf_workspace_signal", "ngwaf_alert_slack", "ngwaf_redaction"}
+	for _, kind := range covered {
+		if !queryCoveredKind(kind) || importRT(kind) != "" {
+			t.Errorf("%s should be query-covered under beta", kind)
+		}
+		if !strings.Contains(skipReason(kind), "terraform query") {
+			t.Errorf("skipReason(%s) = %q", kind, skipReason(kind))
+		}
+	}
+	for _, kind := range []string{"ngwaf_thresholds", "ngwaf_virtual_patches"} {
+		if queryCoveredKind(kind) || importRT(kind) == "" {
+			t.Errorf("%s must keep a hand-written import under beta", kind)
+		}
 	}
 }

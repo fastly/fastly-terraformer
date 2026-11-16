@@ -51,3 +51,4 @@ coverage.out
 coverage.html
 generated.tf.backup
 generated-query.tf
+fastly.tfquery.hcl

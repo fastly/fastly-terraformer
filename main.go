@@ -7,6 +7,7 @@ import (
 	"log"
 	"os"
 	"regexp"
+	"slices"
 	"strings"
 
 	// IMPORTANT: Ensure your go.mod file correctly references github.com/fastly/go-fastly/v17
@@ -186,32 +187,164 @@ var resourceTypeNames = map[string]struct{ classic, beta string }{
 	"ngwaf_virtual_patches":       {"fastly_ngwaf_virtual_patches", "fastly_ngwaf_workspace_virtual_patch"},
 }
 
-// queryCoveredResourceTypes are the fastly-beta explicit-family resource types that
-// support Terraform's native `terraform query -generate-config-out` discovery
-// (see docs/list-resources in the fastly-beta provider repo). fastly-terraformer
-// does not hand-write import blocks for these under -provider beta; instead it
-// emits a .tfquery.hcl file and the user runs `terraform query` directly.
+// queryCoveredResourceTypes are the fastly-beta explicit-family service resource types
+// that support Terraform's native `terraform query -generate-config-out` discovery
+// (see docs/list-resources in the fastly-beta provider repo). fastly-terraformer does
+// not hand-write import blocks for these under -provider beta; instead it emits a
+// .tfquery.hcl file and the user runs `terraform query` directly. Verified against
+// `terraform providers schema -json` -> list_resource_schemas; diff that output
+// against these slices to find new list types.
 var queryCoveredResourceTypes = []string{
-	"fastly_service_cdn",
-	"fastly_service_compute",
-	"fastly_service_domain",
 	"fastly_service_backend",
-	"fastly_service_condition",
-	"fastly_service_vcl",
+	"fastly_service_cache_setting",
+	"fastly_service_cdn",
 	"fastly_service_cdn_acl",
 	"fastly_service_cdn_acl_entries",
+	"fastly_service_compute",
+	"fastly_service_condition",
+	"fastly_service_custom_vcl",
+	"fastly_service_dictionary",
+	"fastly_service_director",
+	"fastly_service_domain",
+	"fastly_service_gzip",
+	"fastly_service_header",
+	"fastly_service_healthcheck",
+	"fastly_service_image_optimizer_default_settings",
 	"fastly_service_logging_bigquery",
 	"fastly_service_logging_blobstorage",
 	"fastly_service_logging_cloudfiles",
 	"fastly_service_logging_datadog",
+	"fastly_service_logging_digitalocean",
+	"fastly_service_logging_elasticsearch",
+	"fastly_service_logging_ftp",
 	"fastly_service_logging_gcs",
+	"fastly_service_logging_googlepubsub",
+	"fastly_service_logging_grafanacloudlogs",
+	"fastly_service_logging_heroku",
+	"fastly_service_logging_honeycomb",
 	"fastly_service_logging_https",
+	"fastly_service_logging_kafka",
+	"fastly_service_logging_kinesis",
+	"fastly_service_logging_loggly",
+	"fastly_service_logging_logshuttle",
 	"fastly_service_logging_newrelic",
 	"fastly_service_logging_newrelicotlp",
+	"fastly_service_logging_openstack",
+	"fastly_service_logging_papertrail",
 	"fastly_service_logging_s3",
+	"fastly_service_logging_scalyr",
+	"fastly_service_logging_sftp",
 	"fastly_service_logging_splunk",
 	"fastly_service_logging_sumologic",
 	"fastly_service_logging_syslog",
+	"fastly_service_ratelimiter",
+	"fastly_service_request_setting",
+	"fastly_service_resource_link",
+	"fastly_service_response_object",
+	"fastly_service_settings",
+}
+
+// ngwafQueryCoveredResourceTypes are the NGWAF list types discovered via
+// `terraform query`. Exceptions deliberately absent (query output unusable, imported
+// with hand-written import blocks instead): fastly_ngwaf_workspace_virtual_patch (full
+// mostly-disabled catalog per workspace; very slow) and fastly_ngwaf_workspace_threshold
+// (empty names fail provider validation).
+// fastly_ngwaf_workspace_templated_signal_rule stays here but queryTypesFor drops it
+// unless -include-templated-signal-rules is set (platform rules with no conditions fail
+// with "Missing rule conditions").
+var ngwafQueryCoveredResourceTypes = []string{
+	"fastly_ngwaf_country_list",
+	"fastly_ngwaf_ip_list",
+	"fastly_ngwaf_request_rule",
+	"fastly_ngwaf_signal",
+	"fastly_ngwaf_signal_list",
+	"fastly_ngwaf_signal_rule",
+	"fastly_ngwaf_string_list",
+	"fastly_ngwaf_wildcard_list",
+	"fastly_ngwaf_workspace",
+	"fastly_ngwaf_workspace_alert_datadog_integration",
+	"fastly_ngwaf_workspace_alert_jira_integration",
+	"fastly_ngwaf_workspace_alert_mailing_list_integration",
+	"fastly_ngwaf_workspace_alert_microsoft_teams_integration",
+	"fastly_ngwaf_workspace_alert_opsgenie_integration",
+	"fastly_ngwaf_workspace_alert_pagerduty_integration",
+	"fastly_ngwaf_workspace_alert_slack_integration",
+	"fastly_ngwaf_workspace_alert_webhook_integration",
+	"fastly_ngwaf_workspace_country_list",
+	"fastly_ngwaf_workspace_ip_list",
+	"fastly_ngwaf_workspace_rate_limit_rule",
+	"fastly_ngwaf_workspace_redaction",
+	"fastly_ngwaf_workspace_request_rule",
+	"fastly_ngwaf_workspace_signal",
+	"fastly_ngwaf_workspace_signal_list",
+	"fastly_ngwaf_workspace_signal_rule",
+	"fastly_ngwaf_workspace_string_list",
+	"fastly_ngwaf_workspace_templated_signal_rule",
+	"fastly_ngwaf_workspace_wildcard_list",
+}
+
+const templatedSignalRuleType = "fastly_ngwaf_workspace_templated_signal_rule"
+
+// queryTypesFor returns the `list` block types for fastly.tfquery.hcl.
+// ngwafOnly (-import ngwaf) yields NGWAF types only; excludeNGWAF (-vcl-service-id)
+// yields service types only.
+func queryTypesFor(ngwafOnly, excludeNGWAF, includeTemplatedSignalRules bool) []string {
+	var types []string
+	if !ngwafOnly {
+		types = append(types, queryCoveredResourceTypes...)
+	}
+	if !excludeNGWAF {
+		for _, t := range ngwafQueryCoveredResourceTypes {
+			if t == templatedSignalRuleType && !includeTemplatedSignalRules {
+				continue
+			}
+			types = append(types, t)
+		}
+	}
+	return types
+}
+
+// queryCoveredKind reports whether kind is discovered by `terraform query` under the
+// active provider, so no hand-written import block should be emitted for it. The
+// NGWAF list/rule kinds are split by API Type into several beta resources, all of
+// which are query-covered.
+func queryCoveredKind(kind string) bool {
+	if activeProvider != providerBeta {
+		return false
+	}
+	switch kind {
+	case "ngwaf_account_list", "ngwaf_account_rule", "ngwaf_workspace_list", "ngwaf_workspace_rule":
+		return true
+	}
+	t := resourceTypeNames[kind].beta
+	return t != "" && (slices.Contains(queryCoveredResourceTypes, t) || slices.Contains(ngwafQueryCoveredResourceTypes, t))
+}
+
+// importRT is rt() for importers: it returns "" when the kind should not get a
+// hand-written import block (unmapped, or covered by `terraform query`).
+func importRT(kind string) string {
+	if queryCoveredKind(kind) {
+		return ""
+	}
+	return rt(kind)
+}
+
+// skipReason explains why importRT returned "" for kind.
+func skipReason(kind string) string {
+	if queryCoveredKind(kind) {
+		return "covered by `terraform query` (fastly.tfquery.hcl)"
+	}
+	return fmt.Sprintf("not yet mapped for the %s provider", activeProvider)
+}
+
+// listUnlessCovered runs a go-fastly List call, except when kind is covered by
+// `terraform query`, in which case it returns an empty result without hitting the
+// (throttled) API.
+func listUnlessCovered[I, T any](kind string, list func(context.Context, *fastly.Client, I) (*T, error), client *fastly.Client, input I) (*T, error) {
+	if queryCoveredKind(kind) {
+		return new(T), nil
+	}
+	return list(context.Background(), client, input)
 }
 
 // rt returns the Terraform resource type name for kind under the active provider
@@ -228,18 +361,21 @@ func rt(kind string) string {
 	return entry.classic
 }
 
-// writeQueryFile writes a .tfquery.hcl file with one `list` block per
-// query-covered fastly-beta resource type, for use with
-// `terraform query -generate-config-out=<file>`.
-func writeQueryFile(path, providerLocalName string) error {
+// writeQueryFile writes a .tfquery.hcl file with one `list` block per resource type,
+// for use with `terraform query -generate-config-out=<file>`. limit overrides
+// Terraform's default of 100 results per list block; 0 omits the attribute.
+func writeQueryFile(path, providerLocalName string, types []string, limit int) error {
 	queryFile := hclwrite.NewEmptyFile()
 	queryBody := queryFile.Body()
-	for _, resourceType := range queryCoveredResourceTypes {
+	for _, resourceType := range types {
 		listBlock := queryBody.AppendNewBlock("list", []string{resourceType, "all"})
 		listBody := listBlock.Body()
 		listBody.SetAttributeTraversal("provider", hcl.Traversal{
 			hcl.TraverseRoot{Name: providerLocalName},
 		})
+		if limit > 0 {
+			listBody.SetAttributeValue("limit", cty.NumberIntVal(int64(limit)))
+		}
 		queryBody.AppendNewline()
 	}
 	return os.WriteFile(path, queryFile.Bytes(), 0644)
@@ -254,9 +390,9 @@ func importNGWAFWorkspaces(client *fastly.Client, rootBody *hclwrite.Body) (*wor
 		return nil, 0, err
 	}
 
-	resourceType := rt("ngwaf_workspace")
+	resourceType := importRT("ngwaf_workspace")
 	if resourceType == "" {
-		fmt.Printf("Skipping NGWAF workspace imports: not yet mapped for the %s provider.\n", activeProvider)
+		fmt.Printf("Skipping NGWAF workspace imports: %s.\n", skipReason("ngwaf_workspace"))
 		return ngwafWorkspaces, 0, nil
 	}
 
@@ -305,6 +441,10 @@ func importNGWAFWorkspaces(client *fastly.Client, rootBody *hclwrite.Body) (*wor
 // importNGWAFAccountLists handles importing NGWAF account list resources
 func importNGWAFAccountLists(client *fastly.Client, rootBody *hclwrite.Body) (*lists.Lists, int, error) {
 	fmt.Println("\nFetching NGWAF account lists...")
+	if queryCoveredKind("ngwaf_account_list") {
+		fmt.Printf("Skipping NGWAF account list imports: %s.\n", skipReason("ngwaf_account_list"))
+		return nil, 0, nil
+	}
 	accountScope := &scope.Scope{
 		Type:      scope.ScopeTypeAccount,
 		AppliesTo: []string{"*"},
@@ -316,9 +456,9 @@ func importNGWAFAccountLists(client *fastly.Client, rootBody *hclwrite.Body) (*l
 		return nil, 0, err
 	}
 
-	resourceType := rt("ngwaf_account_list")
+	resourceType := importRT("ngwaf_account_list")
 	if resourceType == "" {
-		fmt.Printf("Skipping NGWAF account list imports: not yet mapped for the %s provider.\n", activeProvider)
+		fmt.Printf("Skipping NGWAF account list imports: %s.\n", skipReason("ngwaf_account_list"))
 		return ngwafLists, 0, nil
 	}
 
@@ -365,6 +505,10 @@ func importNGWAFAccountLists(client *fastly.Client, rootBody *hclwrite.Body) (*l
 // importNGWAFAccountRules handles importing NGWAF account rule resources
 func importNGWAFAccountRules(client *fastly.Client, rootBody *hclwrite.Body) (*rules.Rules, int, error) {
 	fmt.Println("\nFetching NGWAF account rules...")
+	if queryCoveredKind("ngwaf_account_rule") {
+		fmt.Printf("Skipping NGWAF account rule imports: %s.\n", skipReason("ngwaf_account_rule"))
+		return nil, 0, nil
+	}
 	accountScope := &scope.Scope{
 		Type:      scope.ScopeTypeAccount,
 		AppliesTo: []string{"*"},
@@ -376,9 +520,9 @@ func importNGWAFAccountRules(client *fastly.Client, rootBody *hclwrite.Body) (*r
 		return nil, 0, err
 	}
 
-	resourceType := rt("ngwaf_account_rule")
+	resourceType := importRT("ngwaf_account_rule")
 	if resourceType == "" {
-		fmt.Printf("Skipping NGWAF account rule imports: not yet mapped for the %s provider.\n", activeProvider)
+		fmt.Printf("Skipping NGWAF account rule imports: %s.\n", skipReason("ngwaf_account_rule"))
 		return ngwafRules, 0, nil
 	}
 
@@ -425,6 +569,10 @@ func importNGWAFAccountRules(client *fastly.Client, rootBody *hclwrite.Body) (*r
 // importNGWAFAccountSignals handles importing NGWAF account signal resources
 func importNGWAFAccountSignals(client *fastly.Client, rootBody *hclwrite.Body) (*signals.Signals, int, error) {
 	fmt.Println("\nFetching NGWAF account signals...")
+	if queryCoveredKind("ngwaf_account_signal") {
+		fmt.Printf("Skipping NGWAF account signal imports: %s.\n", skipReason("ngwaf_account_signal"))
+		return nil, 0, nil
+	}
 	accountScope := &scope.Scope{
 		Type:      scope.ScopeTypeAccount,
 		AppliesTo: []string{"*"},
@@ -436,9 +584,9 @@ func importNGWAFAccountSignals(client *fastly.Client, rootBody *hclwrite.Body) (
 		return nil, 0, err
 	}
 
-	resourceType := rt("ngwaf_account_signal")
+	resourceType := importRT("ngwaf_account_signal")
 	if resourceType == "" {
-		fmt.Printf("Skipping NGWAF account signal imports: not yet mapped for the %s provider.\n", activeProvider)
+		fmt.Printf("Skipping NGWAF account signal imports: %s.\n", skipReason("ngwaf_account_signal"))
 		return ngwafSignals, 0, nil
 	}
 
@@ -1124,9 +1272,9 @@ func importNGWAFWorkspaceLists(client *fastly.Client, rootBody *hclwrite.Body, n
 		return 0, nil
 	}
 
-	resourceType := rt("ngwaf_workspace_list")
+	resourceType := importRT("ngwaf_workspace_list")
 	if resourceType == "" {
-		fmt.Printf("Skipping NGWAF workspace list imports: not yet mapped for the %s provider.\n", activeProvider)
+		fmt.Printf("Skipping NGWAF workspace list imports: %s.\n", skipReason("ngwaf_workspace_list"))
 		return 0, nil
 	}
 
@@ -1200,9 +1348,9 @@ func importNGWAFWorkspaceRules(client *fastly.Client, rootBody *hclwrite.Body, n
 		return 0, nil
 	}
 
-	resourceType := rt("ngwaf_workspace_rule")
+	resourceType := importRT("ngwaf_workspace_rule")
 	if resourceType == "" {
-		fmt.Printf("Skipping NGWAF workspace rule imports: not yet mapped for the %s provider.\n", activeProvider)
+		fmt.Printf("Skipping NGWAF workspace rule imports: %s.\n", skipReason("ngwaf_workspace_rule"))
 		return 0, nil
 	}
 
@@ -1276,9 +1424,9 @@ func importNGWAFWorkspaceSignals(client *fastly.Client, rootBody *hclwrite.Body,
 		return 0, nil
 	}
 
-	resourceType := rt("ngwaf_workspace_signal")
+	resourceType := importRT("ngwaf_workspace_signal")
 	if resourceType == "" {
-		fmt.Printf("Skipping NGWAF workspace signal imports: not yet mapped for the %s provider.\n", activeProvider)
+		fmt.Printf("Skipping NGWAF workspace signal imports: %s.\n", skipReason("ngwaf_workspace_signal"))
 		return 0, nil
 	}
 
@@ -1359,12 +1507,12 @@ func importNGWAFWorkspaceScopedResources(client *fastly.Client, rootBody *hclwri
 			fmt.Printf("  Processing alerts for workspace: %s (ID: %s)\n", workspace.Name, workspace.WorkspaceID)
 
 			// Datadog alerts
-			datadogResourceType := rt("ngwaf_alert_datadog")
-			datadogAlerts, err := datadog.List(context.Background(), client, &datadog.ListInput{WorkspaceID: &workspace.WorkspaceID})
+			datadogResourceType := importRT("ngwaf_alert_datadog")
+			datadogAlerts, err := listUnlessCovered("ngwaf_alert_datadog", datadog.List, client, &datadog.ListInput{WorkspaceID: &workspace.WorkspaceID})
 			if err != nil {
 				log.Printf("Error listing NGWAF workspace datadog alerts for workspace %s: %v", workspace.WorkspaceID, err)
 			} else if datadogResourceType == "" && len(datadogAlerts.Data) > 0 {
-				fmt.Printf("    Skipping %d datadog alert(s): not yet mapped for the %s provider.\n", len(datadogAlerts.Data), activeProvider)
+				fmt.Printf("    Skipping %d datadog alert(s): %s.\n", len(datadogAlerts.Data), skipReason("ngwaf_alert_datadog"))
 			} else if len(datadogAlerts.Data) > 0 {
 				fmt.Printf("    Found %d datadog alert(s)\n", len(datadogAlerts.Data))
 				for _, alert := range datadogAlerts.Data {
@@ -1399,12 +1547,12 @@ func importNGWAFWorkspaceScopedResources(client *fastly.Client, rootBody *hclwri
 			}
 
 			// Jira alerts
-			jiraResourceType := rt("ngwaf_alert_jira")
-			jiraAlerts, err := jira.List(context.Background(), client, &jira.ListInput{WorkspaceID: &workspace.WorkspaceID})
+			jiraResourceType := importRT("ngwaf_alert_jira")
+			jiraAlerts, err := listUnlessCovered("ngwaf_alert_jira", jira.List, client, &jira.ListInput{WorkspaceID: &workspace.WorkspaceID})
 			if err != nil {
 				log.Printf("Error listing NGWAF workspace jira alerts for workspace %s: %v", workspace.WorkspaceID, err)
 			} else if jiraResourceType == "" && len(jiraAlerts.Data) > 0 {
-				fmt.Printf("    Skipping %d jira alert(s): not yet mapped for the %s provider.\n", len(jiraAlerts.Data), activeProvider)
+				fmt.Printf("    Skipping %d jira alert(s): %s.\n", len(jiraAlerts.Data), skipReason("ngwaf_alert_jira"))
 			} else if len(jiraAlerts.Data) > 0 {
 				fmt.Printf("    Found %d jira alert(s)\n", len(jiraAlerts.Data))
 				for _, alert := range jiraAlerts.Data {
@@ -1438,12 +1586,12 @@ func importNGWAFWorkspaceScopedResources(client *fastly.Client, rootBody *hclwri
 			}
 
 			// Mailing list alerts
-			mailinglistResourceType := rt("ngwaf_alert_mailing_list")
-			mailinglistAlerts, err := mailinglist.List(context.Background(), client, &mailinglist.ListInput{WorkspaceID: &workspace.WorkspaceID})
+			mailinglistResourceType := importRT("ngwaf_alert_mailing_list")
+			mailinglistAlerts, err := listUnlessCovered("ngwaf_alert_mailing_list", mailinglist.List, client, &mailinglist.ListInput{WorkspaceID: &workspace.WorkspaceID})
 			if err != nil {
 				log.Printf("Error listing NGWAF workspace mailing list alerts for workspace %s: %v", workspace.WorkspaceID, err)
 			} else if mailinglistResourceType == "" && len(mailinglistAlerts.Data) > 0 {
-				fmt.Printf("    Skipping %d mailing list alert(s): not yet mapped for the %s provider.\n", len(mailinglistAlerts.Data), activeProvider)
+				fmt.Printf("    Skipping %d mailing list alert(s): %s.\n", len(mailinglistAlerts.Data), skipReason("ngwaf_alert_mailing_list"))
 			} else if len(mailinglistAlerts.Data) > 0 {
 				fmt.Printf("    Found %d mailing list alert(s)\n", len(mailinglistAlerts.Data))
 				for _, alert := range mailinglistAlerts.Data {
@@ -1477,12 +1625,12 @@ func importNGWAFWorkspaceScopedResources(client *fastly.Client, rootBody *hclwri
 			}
 
 			// Microsoft Teams alerts
-			microsoftteamsResourceType := rt("ngwaf_alert_microsoft_teams")
-			microsoftteamsAlerts, err := microsoftteams.List(context.Background(), client, &microsoftteams.ListInput{WorkspaceID: &workspace.WorkspaceID})
+			microsoftteamsResourceType := importRT("ngwaf_alert_microsoft_teams")
+			microsoftteamsAlerts, err := listUnlessCovered("ngwaf_alert_microsoft_teams", microsoftteams.List, client, &microsoftteams.ListInput{WorkspaceID: &workspace.WorkspaceID})
 			if err != nil {
 				log.Printf("Error listing NGWAF workspace microsoft teams alerts for workspace %s: %v", workspace.WorkspaceID, err)
 			} else if microsoftteamsResourceType == "" && len(microsoftteamsAlerts.Data) > 0 {
-				fmt.Printf("    Skipping %d microsoft teams alert(s): not yet mapped for the %s provider.\n", len(microsoftteamsAlerts.Data), activeProvider)
+				fmt.Printf("    Skipping %d microsoft teams alert(s): %s.\n", len(microsoftteamsAlerts.Data), skipReason("ngwaf_alert_microsoft_teams"))
 			} else if len(microsoftteamsAlerts.Data) > 0 {
 				fmt.Printf("    Found %d microsoft teams alert(s)\n", len(microsoftteamsAlerts.Data))
 				for _, alert := range microsoftteamsAlerts.Data {
@@ -1516,12 +1664,12 @@ func importNGWAFWorkspaceScopedResources(client *fastly.Client, rootBody *hclwri
 			}
 
 			// Opsgenie alerts
-			opsgenieResourceType := rt("ngwaf_alert_opsgenie")
-			opsgenieAlerts, err := opsgenie.List(context.Background(), client, &opsgenie.ListInput{WorkspaceID: &workspace.WorkspaceID})
+			opsgenieResourceType := importRT("ngwaf_alert_opsgenie")
+			opsgenieAlerts, err := listUnlessCovered("ngwaf_alert_opsgenie", opsgenie.List, client, &opsgenie.ListInput{WorkspaceID: &workspace.WorkspaceID})
 			if err != nil {
 				log.Printf("Error listing NGWAF workspace opsgenie alerts for workspace %s: %v", workspace.WorkspaceID, err)
 			} else if opsgenieResourceType == "" && len(opsgenieAlerts.Data) > 0 {
-				fmt.Printf("    Skipping %d opsgenie alert(s): not yet mapped for the %s provider.\n", len(opsgenieAlerts.Data), activeProvider)
+				fmt.Printf("    Skipping %d opsgenie alert(s): %s.\n", len(opsgenieAlerts.Data), skipReason("ngwaf_alert_opsgenie"))
 			} else if len(opsgenieAlerts.Data) > 0 {
 				fmt.Printf("    Found %d opsgenie alert(s)\n", len(opsgenieAlerts.Data))
 				for _, alert := range opsgenieAlerts.Data {
@@ -1555,12 +1703,12 @@ func importNGWAFWorkspaceScopedResources(client *fastly.Client, rootBody *hclwri
 			}
 
 			// PagerDuty alerts
-			pagerdutyResourceType := rt("ngwaf_alert_pagerduty")
-			pagerdutyAlerts, err := pagerduty.List(context.Background(), client, &pagerduty.ListInput{WorkspaceID: &workspace.WorkspaceID})
+			pagerdutyResourceType := importRT("ngwaf_alert_pagerduty")
+			pagerdutyAlerts, err := listUnlessCovered("ngwaf_alert_pagerduty", pagerduty.List, client, &pagerduty.ListInput{WorkspaceID: &workspace.WorkspaceID})
 			if err != nil {
 				log.Printf("Error listing NGWAF workspace pagerduty alerts for workspace %s: %v", workspace.WorkspaceID, err)
 			} else if pagerdutyResourceType == "" && len(pagerdutyAlerts.Data) > 0 {
-				fmt.Printf("    Skipping %d pagerduty alert(s): not yet mapped for the %s provider.\n", len(pagerdutyAlerts.Data), activeProvider)
+				fmt.Printf("    Skipping %d pagerduty alert(s): %s.\n", len(pagerdutyAlerts.Data), skipReason("ngwaf_alert_pagerduty"))
 			} else if len(pagerdutyAlerts.Data) > 0 {
 				fmt.Printf("    Found %d pagerduty alert(s)\n", len(pagerdutyAlerts.Data))
 				for _, alert := range pagerdutyAlerts.Data {
@@ -1594,12 +1742,12 @@ func importNGWAFWorkspaceScopedResources(client *fastly.Client, rootBody *hclwri
 			}
 
 			// Slack alerts
-			slackResourceType := rt("ngwaf_alert_slack")
-			slackAlerts, err := slack.List(context.Background(), client, &slack.ListInput{WorkspaceID: &workspace.WorkspaceID})
+			slackResourceType := importRT("ngwaf_alert_slack")
+			slackAlerts, err := listUnlessCovered("ngwaf_alert_slack", slack.List, client, &slack.ListInput{WorkspaceID: &workspace.WorkspaceID})
 			if err != nil {
 				log.Printf("Error listing NGWAF workspace slack alerts for workspace %s: %v", workspace.WorkspaceID, err)
 			} else if slackResourceType == "" && len(slackAlerts.Data) > 0 {
-				fmt.Printf("    Skipping %d slack alert(s): not yet mapped for the %s provider.\n", len(slackAlerts.Data), activeProvider)
+				fmt.Printf("    Skipping %d slack alert(s): %s.\n", len(slackAlerts.Data), skipReason("ngwaf_alert_slack"))
 			} else if len(slackAlerts.Data) > 0 {
 				fmt.Printf("    Found %d slack alert(s)\n", len(slackAlerts.Data))
 				for _, alert := range slackAlerts.Data {
@@ -1633,12 +1781,12 @@ func importNGWAFWorkspaceScopedResources(client *fastly.Client, rootBody *hclwri
 			}
 
 			// Webhook alerts
-			webhookResourceType := rt("ngwaf_alert_webhook")
-			webhookAlerts, err := webhook.List(context.Background(), client, &webhook.ListInput{WorkspaceID: &workspace.WorkspaceID})
+			webhookResourceType := importRT("ngwaf_alert_webhook")
+			webhookAlerts, err := listUnlessCovered("ngwaf_alert_webhook", webhook.List, client, &webhook.ListInput{WorkspaceID: &workspace.WorkspaceID})
 			if err != nil {
 				log.Printf("Error listing NGWAF workspace webhook alerts for workspace %s: %v", workspace.WorkspaceID, err)
 			} else if webhookResourceType == "" && len(webhookAlerts.Data) > 0 {
-				fmt.Printf("    Skipping %d webhook alert(s): not yet mapped for the %s provider.\n", len(webhookAlerts.Data), activeProvider)
+				fmt.Printf("    Skipping %d webhook alert(s): %s.\n", len(webhookAlerts.Data), skipReason("ngwaf_alert_webhook"))
 			} else if len(webhookAlerts.Data) > 0 {
 				fmt.Printf("    Found %d webhook alert(s)\n", len(webhookAlerts.Data))
 				for _, alert := range webhookAlerts.Data {
@@ -1672,12 +1820,12 @@ func importNGWAFWorkspaceScopedResources(client *fastly.Client, rootBody *hclwri
 			}
 
 			// Redactions
-			redactionResourceType := rt("ngwaf_redaction")
-			workspaceRedactions, err := redactions.List(context.Background(), client, &redactions.ListInput{WorkspaceID: &workspace.WorkspaceID})
+			redactionResourceType := importRT("ngwaf_redaction")
+			workspaceRedactions, err := listUnlessCovered("ngwaf_redaction", redactions.List, client, &redactions.ListInput{WorkspaceID: &workspace.WorkspaceID})
 			if err != nil {
 				log.Printf("Error listing NGWAF workspace redactions for workspace %s: %v", workspace.WorkspaceID, err)
 			} else if redactionResourceType == "" && len(workspaceRedactions.Data) > 0 {
-				fmt.Printf("    Skipping %d redaction(s): not yet mapped for the %s provider.\n", len(workspaceRedactions.Data), activeProvider)
+				fmt.Printf("    Skipping %d redaction(s): %s.\n", len(workspaceRedactions.Data), skipReason("ngwaf_redaction"))
 			} else if len(workspaceRedactions.Data) > 0 {
 				fmt.Printf("    Found %d redaction(s)\n", len(workspaceRedactions.Data))
 				for _, redaction := range workspaceRedactions.Data {
@@ -1711,12 +1859,12 @@ func importNGWAFWorkspaceScopedResources(client *fastly.Client, rootBody *hclwri
 			}
 
 			// Thresholds
-			thresholdResourceType := rt("ngwaf_thresholds")
-			workspaceThresholds, err := thresholds.List(context.Background(), client, &thresholds.ListInput{WorkspaceID: &workspace.WorkspaceID})
+			thresholdResourceType := importRT("ngwaf_thresholds")
+			workspaceThresholds, err := listUnlessCovered("ngwaf_thresholds", thresholds.List, client, &thresholds.ListInput{WorkspaceID: &workspace.WorkspaceID})
 			if err != nil {
 				log.Printf("Error listing NGWAF workspace thresholds for workspace %s: %v", workspace.WorkspaceID, err)
 			} else if thresholdResourceType == "" && len(workspaceThresholds.Data) > 0 {
-				fmt.Printf("    Skipping %d threshold(s): not yet mapped for the %s provider.\n", len(workspaceThresholds.Data), activeProvider)
+				fmt.Printf("    Skipping %d threshold(s): %s.\n", len(workspaceThresholds.Data), skipReason("ngwaf_thresholds"))
 			} else if len(workspaceThresholds.Data) > 0 {
 				fmt.Printf("    Found %d threshold(s)\n", len(workspaceThresholds.Data))
 				for _, threshold := range workspaceThresholds.Data {
@@ -1750,12 +1898,12 @@ func importNGWAFWorkspaceScopedResources(client *fastly.Client, rootBody *hclwri
 			}
 
 			// Virtual Patches
-			virtualPatchResourceType := rt("ngwaf_virtual_patches")
-			workspaceVirtualPatches, err := virtualpatches.List(context.Background(), client, &virtualpatches.ListInput{WorkspaceID: &workspace.WorkspaceID})
+			virtualPatchResourceType := importRT("ngwaf_virtual_patches")
+			workspaceVirtualPatches, err := listUnlessCovered("ngwaf_virtual_patches", virtualpatches.List, client, &virtualpatches.ListInput{WorkspaceID: &workspace.WorkspaceID})
 			if err != nil {
 				log.Printf("Error listing NGWAF workspace virtual patches for workspace %s: %v", workspace.WorkspaceID, err)
 			} else if virtualPatchResourceType == "" && len(workspaceVirtualPatches.Data) > 0 {
-				fmt.Printf("    Skipping %d virtual patch(es): not yet mapped for the %s provider.\n", len(workspaceVirtualPatches.Data), activeProvider)
+				fmt.Printf("    Skipping %d virtual patch(es): %s.\n", len(workspaceVirtualPatches.Data), skipReason("ngwaf_virtual_patches"))
 			} else if len(workspaceVirtualPatches.Data) > 0 {
 				fmt.Printf("    Found %d virtual patch(es)\n", len(workspaceVirtualPatches.Data))
 				for _, virtualPatch := range workspaceVirtualPatches.Data {
@@ -1793,12 +1941,23 @@ func importNGWAFWorkspaceScopedResources(client *fastly.Client, rootBody *hclwri
 	return importCount, nil
 }
 
+// writeQueryFileOrLog writes fastly.tfquery.hcl for the given list types and reports the result.
+func writeQueryFileOrLog(path string, types []string, limit int) {
+	if err := writeQueryFile(path, "fastly", types, limit); err != nil {
+		log.Printf("Error writing %s: %v", path, err)
+		return
+	}
+	fmt.Printf("Successfully generated %s with %d `list` block(s). Run `terraform query -generate-config-out=generated-query.tf` to discover them.\n", path, len(types))
+}
+
 func main() {
 	// --- 0. Parse CLI Arguments ---
 	var importMode = flag.String("import", "all", "Specify which resources to import: all (default) or ngwaf")
 	var showHelp = flag.Bool("help", false, "Show help information")
 	var vclServiceID = flag.String("vcl-service-id", "", "Specify a single VCL service ID to import (optional, only applicable with -import all)")
 	var providerFlag = flag.String("provider", providerClassic, "Target Terraform provider: classic (default) or beta (fastly-beta explicit resource family)")
+	var queryLimit = flag.Int("query-limit", 1000, "limit applied to each `list` block in fastly.tfquery.hcl (beta only; Terraform's default of 100 would truncate)")
+	var includeTemplatedSignalRules = flag.Bool("include-templated-signal-rules", false, "add the templated signal rule `list` block under -provider beta (default off: platform rules fail with 'Missing rule conditions')")
 	flag.Usage = func() {
 		fmt.Fprintf(os.Stderr, "Usage: %s [options]\n", os.Args[0])
 		fmt.Fprintf(os.Stderr, "\nfastly-terraformer generates Terraform import blocks for Fastly resources.\n\n")
@@ -2218,12 +2377,7 @@ func main() {
 		fmt.Printf("\nSuccessfully generated %s with %d import block(s).\n", outputPath, importCount)
 
 		if activeProvider == providerBeta {
-			queryPath := "./fastly.tfquery.hcl"
-			if err := writeQueryFile(queryPath, "fastly"); err != nil {
-				log.Printf("Error writing %s: %v", queryPath, err)
-			} else {
-				fmt.Printf("Successfully generated %s with %d `list` block(s). Run `terraform query -generate-config-out=generated.tf` to discover fastly_service_cdn/compute, domains, backends, conditions, VCL, ACLs, and logging endpoints.\n", queryPath, len(queryCoveredResourceTypes))
-			}
+			writeQueryFileOrLog("./fastly.tfquery.hcl", queryTypesFor(false, *vclServiceID != "", *includeTemplatedSignalRules), *queryLimit)
 		}
 
 		// --- Summary Sections (for reference) ---
@@ -2357,6 +2511,10 @@ func main() {
 		}
 
 		fmt.Printf("\nSuccessfully generated %s with %d import block(s).\n", outputPath, importCount)
+
+		if activeProvider == providerBeta {
+			writeQueryFileOrLog("./fastly.tfquery.hcl", queryTypesFor(true, false, *includeTemplatedSignalRules), *queryLimit)
+		}
 
 		// --- Summary Sections (for reference) ---
 		// Add NGWAF workspace summary
