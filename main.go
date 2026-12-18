@@ -751,51 +751,6 @@ func importTLSCertificates(client *fastly.Client, rootBody *hclwrite.Body) (int,
 	return importCount, nil
 }
 
-// importTLSConfigurations handles importing Fastly TLS configuration resources
-func importTLSConfigurations(client *fastly.Client, rootBody *hclwrite.Body) (int, error) {
-	fmt.Println("\nFetching Fastly TLS configurations...")
-
-	tlsConfigurations, err := client.ListCustomTLSConfigurations(context.Background(), &fastly.ListCustomTLSConfigurationsInput{})
-	if err != nil {
-		log.Printf("Error listing TLS configurations: %v. Skipping TLS configuration imports.", err)
-		return 0, err
-	}
-
-	importCount := 0
-	if len(tlsConfigurations) == 0 {
-		fmt.Println("No TLS configurations found for this account.")
-	} else {
-		fmt.Printf("Found %d TLS configuration(s). Adding to import.tf...\n", len(tlsConfigurations))
-
-		for _, configuration := range tlsConfigurations {
-			if configuration.ID == "" {
-				log.Printf("Skipping TLS configuration with empty ID\n")
-				continue
-			}
-
-			// Sanitize the configuration ID for the Terraform resource name
-			tfConfigurationResourceName := sanitizeForTerraformResourceName(configuration.ID, "tls_configuration")
-
-			// Create the import block for the TLS configuration
-			configurationImportBlock := rootBody.AppendNewBlock("import", nil)
-			configurationImportBody := configurationImportBlock.Body()
-			configurationImportBody.SetAttributeValue("id", cty.StringVal(configuration.ID))
-
-			// Set the Terraform resource type and name
-			configurationImportBody.SetAttributeTraversal("to", hcl.Traversal{
-				hcl.TraverseRoot{Name: "fastly_tls_configuration"},
-				hcl.TraverseAttr{Name: tfConfigurationResourceName},
-			})
-			rootBody.AppendNewline()
-			importCount++
-
-			fmt.Printf("  Added import for TLS configuration: %s as fastly_tls_configuration.%s\n", configuration.ID, tfConfigurationResourceName)
-		}
-	}
-
-	return importCount, nil
-}
-
 // importTLSPrivateKeys handles importing Fastly TLS private key resources
 func importTLSPrivateKeys(client *fastly.Client, rootBody *hclwrite.Body) (int, error) {
 	fmt.Println("\nFetching Fastly TLS private keys...")
@@ -1899,11 +1854,6 @@ func main() {
 		tlsCertificateImportCount, err := importTLSCertificates(client, rootBody)
 		if err == nil {
 			importCount += tlsCertificateImportCount
-		}
-
-		tlsConfigurationImportCount, err := importTLSConfigurations(client, rootBody)
-		if err == nil {
-			importCount += tlsConfigurationImportCount
 		}
 
 		tlsPrivateKeyImportCount, err := importTLSPrivateKeys(client, rootBody)

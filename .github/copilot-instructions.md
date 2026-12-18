@@ -283,7 +283,7 @@ import {
 
 ### TLS and Security
 - TLS subscriptions, activations, certificates
-- TLS configurations and private keys
+- TLS private keys (not TLS configurations: the provider only has a data source for them)
 
 ## Common Patterns for Adding New Resources
 

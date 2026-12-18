@@ -43,8 +43,12 @@
 - ✅ **`fastly_tls_subscription`** - TLS subscriptions
 - ✅ **`fastly_tls_activation`** - TLS certificate activations
 - ✅ **`fastly_tls_certificate`** - TLS certificates
-- ✅ **`fastly_tls_configuration`** - TLS configurations  
 - ✅ **`fastly_tls_private_key`** - TLS private keys
+
+> **Note**: TLS configurations are not imported: the Fastly provider only offers
+> [`fastly_tls_configuration`](https://registry.terraform.io/providers/fastly/fastly/latest/docs/data-sources/tls_configuration)
+> as a data source, not as a resource. Use the data source to look up an existing
+> configuration (for example, to reference its ID); it cannot create or change one.
 
 ### Account-Level Resources
 - ✅ **`fastly_user`** - User management
