@@ -627,13 +627,6 @@ func TestImportTLSCertificates(t *testing.T) {
 	_ = fn // Use the variable to avoid unused variable error
 }
 
-// TestImportTLSConfigurations tests the TLS configuration import function
-func TestImportTLSConfigurations(t *testing.T) {
-	// Verify function signature exists
-	fn := importTLSConfigurations
-	_ = fn // Use the variable to avoid unused variable error
-}
-
 // TestImportTLSPrivateKeys tests the TLS private key import function
 func TestImportTLSPrivateKeys(t *testing.T) {
 	// Verify function signature exists
