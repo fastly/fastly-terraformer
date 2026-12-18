@@ -241,6 +241,7 @@ go build -o fastly-terraformer .
 make clean
 
 # Full workflow shortcuts
+make run        # Build and import all resources (beta provider)
 make rengwaf    # Clean and import NGWAF only (beta provider)
 ```
 

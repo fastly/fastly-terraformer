@@ -98,7 +98,7 @@
 
 Unlike the classic provider (and fastly-beta's own auto-compatibility family), the explicit family does **not** clone or activate service versions automatically — generated resources are pinned to whatever version was active (or latest) at discovery time, and further edits require you to manage version cloning/activation yourself.
 
-Makefile shortcuts: `make ngwaf` (build + discover NGWAF resources via `terraform query` + plan) and `make rengwaf` (clean + `make ngwaf`). There is no all-resources make target; run `./fastly-terraformer -provider beta` and `terraform query -generate-config-out=generated-query.tf` by hand for that.
+Makefile shortcuts: `make run` (build + discover all resources via `terraform query` + plan), `make ngwaf` (the same for NGWAF only) and `make rengwaf` (clean + `make ngwaf`).
 
 ## Currently Unsupported Resources (Not Imported)
 
@@ -236,10 +236,13 @@ export FASTLY_API_TOKEN="your-fastly-api-token-here"
 The repository includes convenient Make targets:
 
 ```bash
+# Build and import all resources (beta provider)
+make run
+
 # Clean previous runs and import only NGWAF resources (beta provider)
 make rengwaf
 
-# Build and run (NGWAF only, beta provider)
+# Build and import only NGWAF resources (beta provider)
 make ngwaf
 
 # Initialize Terraform
