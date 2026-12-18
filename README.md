@@ -170,8 +170,9 @@ Restricts the import to a single VCL service, identified by its Fastly service I
 **Behavior:**
 
 - Only applicable with `-import all` mode (the default). If used with `-import ngwaf`, the flag is ignored and a warning is printed.
+- The service is fetched directly by ID, so the account's full service list is not downloaded.
 - The specified service must exist and must be a VCL service (not a Compute service). The tool returns an error if the ID is not found or belongs to a non-VCL service.
-- NGWAF imports are automatically skipped when this flag is set, because the import is scoped to a single service.
+- Account-wide resources are skipped when this flag is set, because the import is scoped to a single service: stores, Object Storage access keys, TLS resources, users, service authorizations and NGWAF. The output contains only the service and its dynamic snippets.
 
 **Example:**
 

@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -107,22 +108,90 @@ func validateImportMode(mode string) string {
 	return mode
 }
 
-// filterServicesByVCLServiceID filters a service list to only the service with the given ID.
-// If vclServiceID is empty, the original services slice is returned unmodified.
+type serviceGetter interface {
+	GetService(ctx context.Context, i *fastly.GetServiceInput) (*fastly.Service, error)
+}
+
+type servicesClient interface {
+	serviceGetter
+	ListServices(ctx context.Context, i *fastly.ListServicesInput) ([]*fastly.Service, error)
+}
+
+// Fastly service IDs are alphanumeric. Checking this up front matters because
+// go-fastly drops "." and ".." path components, which would turn the request
+// into GET /service (the account-wide listing) instead of a single lookup.
+var serviceIDPattern = regexp.MustCompile(`^[A-Za-z0-9]+$`)
+
+// fetchVCLService fetches a single service by ID instead of listing every
+// service on the account, which can take a very long time on large accounts.
 // An error is returned if the ID is not found or identifies a non-VCL service.
-func filterServicesByVCLServiceID(services []*fastly.Service, vclServiceID string) ([]*fastly.Service, error) {
-	if vclServiceID == "" {
-		return services, nil
+func fetchVCLService(ctx context.Context, client serviceGetter, vclServiceID string) (*fastly.Service, error) {
+	if !serviceIDPattern.MatchString(vclServiceID) {
+		return nil, fmt.Errorf("invalid service ID %q: must be alphanumeric", vclServiceID)
 	}
-	for _, svc := range services {
-		if svc.ServiceID != nil && *svc.ServiceID == vclServiceID {
-			if svc.Type != nil && *svc.Type != "vcl" {
-				return nil, fmt.Errorf("service ID %s is not a VCL service (type: %s)", vclServiceID, *svc.Type)
+
+	svc, err := client.GetService(ctx, &fastly.GetServiceInput{ServiceID: vclServiceID})
+	if err != nil {
+		var httpErr *fastly.HTTPError
+		if errors.As(err, &httpErr) {
+			switch {
+			case httpErr.IsNotFound():
+				return nil, fmt.Errorf("no service found with ID %s: %w", vclServiceID, err)
+			case httpErr.IsBadRequest():
+				// The API answers 400 rather than 404 for an unknown service ID,
+				// but 400 can have other causes, so keep the API's own error too.
+				return nil, fmt.Errorf("no service found with ID %s (API returned 400 Bad Request): %w", vclServiceID, err)
 			}
-			return []*fastly.Service{svc}, nil
 		}
+		return nil, fmt.Errorf("error fetching service %s: %w", vclServiceID, err)
 	}
-	return nil, fmt.Errorf("no VCL service found with ID %s", vclServiceID)
+	if svc == nil {
+		return nil, fmt.Errorf("fetching service %s returned no data", vclServiceID)
+	}
+	if svc.ServiceID == nil || *svc.ServiceID != vclServiceID {
+		var got string
+		if svc.ServiceID != nil {
+			got = *svc.ServiceID
+		}
+		return nil, fmt.Errorf("fetching service %s returned service ID %q", vclServiceID, got)
+	}
+	if svc.Type == nil {
+		return nil, fmt.Errorf("service %s has no type in the API response", vclServiceID)
+	}
+	if *svc.Type != "vcl" {
+		return nil, fmt.Errorf("service ID %s is not a VCL service (type: %s)", vclServiceID, *svc.Type)
+	}
+	return svc, nil
+}
+
+// selectServices returns the services to import. detailed reports whether the
+// services came from GetService (and so already include their versions), which
+// lets the caller skip fetching them again for dynamic snippets.
+func selectServices(ctx context.Context, client servicesClient, vclServiceID string) (services []*fastly.Service, detailed bool, err error) {
+	if vclServiceID != "" {
+		fmt.Printf("Fetching VCL service %s...\n", vclServiceID)
+		svc, err := fetchVCLService(ctx, client, vclServiceID)
+		if err != nil {
+			return nil, false, err
+		}
+		return []*fastly.Service{svc}, true, nil
+	}
+
+	fmt.Println("Fetching Fastly services...")
+	services, err = client.ListServices(ctx, &fastly.ListServicesInput{})
+	if err != nil {
+		return nil, false, err
+	}
+	return services, false, nil
+}
+
+// serviceDetailsFor returns the GetService view of a service, reusing it when
+// it was already fetched that way.
+func serviceDetailsFor(ctx context.Context, client serviceGetter, service *fastly.Service, serviceID string, detailed bool) (*fastly.Service, error) {
+	if detailed {
+		return service, nil
+	}
+	return client.GetService(ctx, &fastly.GetServiceInput{ServiceID: serviceID})
 }
 
 // importNGWAFWorkspaces handles importing NGWAF workspace resources
@@ -1535,6 +1604,33 @@ func importNGWAFWorkspaceScopedResources(client *fastly.Client, rootBody *hclwri
 	return importCount, nil
 }
 
+// importAccountWideResources imports resources that belong to the account
+// rather than to a service, returning the number of import blocks added.
+// Each importer logs and skips its own failures.
+func importAccountWideResources(client *fastly.Client, rootBody *hclwrite.Body) int {
+	importCount := 0
+	importers := []func(*fastly.Client, *hclwrite.Body) (int, error){
+		importConfigStores,
+		importConfigStoreEntries,
+		importKVStores,
+		importSecretStores,
+		// Object Storage buckets themselves are managed via the AWS S3 provider.
+		importObjectStorageAccessKeys,
+		importTLSSubscriptions,
+		importTLSActivations,
+		importTLSCertificates,
+		importTLSPrivateKeys,
+		importUsers,
+		importServiceAuthorizations,
+	}
+	for _, importer := range importers {
+		if count, err := importer(client, rootBody); err == nil {
+			importCount += count
+		}
+	}
+	return importCount
+}
+
 func main() {
 	// --- 0. Parse CLI Arguments ---
 	var importMode = flag.String("import", "all", "Specify which resources to import: all (default) or ngwaf")
@@ -1600,22 +1696,13 @@ func main() {
 	switch *importMode {
 	case "all":
 		// --- 3a. List All Services ---
-		listServicesInput := &fastly.ListServicesInput{}
-
-		fmt.Println("Fetching Fastly services...")
-		var err error
-		services, err = client.ListServices(context.Background(), listServicesInput)
+		var servicesDetailed bool
+		services, servicesDetailed, err = selectServices(context.Background(), client, *vclServiceID)
 		if err != nil {
-			log.Fatalf("Error listing Fastly services: %v", err)
-		}
-
-		// If a specific VCL service ID was requested, filter to only that service
-		if *vclServiceID != "" {
-			services, err = filterServicesByVCLServiceID(services, *vclServiceID)
-			if err != nil {
-				log.Fatalf("Error filtering services by VCL service ID: %v", err)
+			if *vclServiceID != "" {
+				log.Fatalf("Error fetching VCL service: %v", err)
 			}
-			fmt.Printf("Filtered to VCL service ID: %s\n", *vclServiceID)
+			log.Fatalf("Error listing Fastly services: %v", err)
 		}
 
 		if len(services) == 0 {
@@ -1680,7 +1767,7 @@ func main() {
 				if serviceType == "vcl" {
 					fmt.Printf("Processing VCL service: %s (ID: %s) for dynamic snippets...\n", serviceName, serviceIDValue)
 
-					serviceDetails, err := client.GetService(context.Background(), &fastly.GetServiceInput{ServiceID: serviceIDValue})
+					serviceDetails, err := serviceDetailsFor(context.Background(), client, service, serviceIDValue, servicesDetailed)
 					if err != nil {
 						log.Printf("Error fetching service details for service ID %s: %v. Skipping dynamic snippets.", serviceIDValue, err)
 						continue
@@ -1813,63 +1900,13 @@ func main() {
 			}
 		}
 
-		// --- 4. Process Store Resources ---
-		configStoreImportCount, err := importConfigStores(client, rootBody)
-		if err == nil {
-			importCount += configStoreImportCount
-		}
-
-		configStoreEntriesImportCount, err := importConfigStoreEntries(client, rootBody)
-		if err == nil {
-			importCount += configStoreEntriesImportCount
-		}
-
-		kvStoreImportCount, err := importKVStores(client, rootBody)
-		if err == nil {
-			importCount += kvStoreImportCount
-		}
-
-		secretStoreImportCount, err := importSecretStores(client, rootBody)
-		if err == nil {
-			importCount += secretStoreImportCount
-		}
-
-		// Object Storage access keys (buckets themselves are managed via the AWS S3 provider)
-		objectStorageAccessKeyImportCount, err := importObjectStorageAccessKeys(client, rootBody)
-		if err == nil {
-			importCount += objectStorageAccessKeyImportCount
-		}
-
-		// --- 5. Process TLS Resources ---
-		tlsSubscriptionImportCount, err := importTLSSubscriptions(client, rootBody)
-		if err == nil {
-			importCount += tlsSubscriptionImportCount
-		}
-
-		tlsActivationImportCount, err := importTLSActivations(client, rootBody)
-		if err == nil {
-			importCount += tlsActivationImportCount
-		}
-
-		tlsCertificateImportCount, err := importTLSCertificates(client, rootBody)
-		if err == nil {
-			importCount += tlsCertificateImportCount
-		}
-
-		tlsPrivateKeyImportCount, err := importTLSPrivateKeys(client, rootBody)
-		if err == nil {
-			importCount += tlsPrivateKeyImportCount
-		}
-
-		// --- 6. Process User and Authorization Resources ---
-		userImportCount, err := importUsers(client, rootBody)
-		if err == nil {
-			importCount += userImportCount
-		}
-
-		serviceAuthorizationImportCount, err := importServiceAuthorizations(client, rootBody)
-		if err == nil {
-			importCount += serviceAuthorizationImportCount
+		// --- 4-6. Process Account-Wide Resources ---
+		// Stores, TLS, users and service authorizations belong to the whole
+		// account, not to a service, so a single-service import leaves them out.
+		if *vclServiceID == "" {
+			importCount += importAccountWideResources(client, rootBody)
+		} else {
+			fmt.Println("\nSkipping account-wide imports (stores, Object Storage access keys, TLS, users, service authorizations) because -vcl-service-id is set.")
 		}
 
 		// --- 7. Process NGWAF Resources ---
