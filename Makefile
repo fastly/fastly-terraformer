@@ -55,3 +55,7 @@ ngwaf:
 rengwaf:
 	make clean
 	make ngwaf
+
+rerun:
+	make clean
+	make run
