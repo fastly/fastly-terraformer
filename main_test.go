@@ -1,6 +1,9 @@
 package main
 
 import (
+	"context"
+	"errors"
+	"net/http"
 	"strings"
 	"testing"
 
@@ -329,8 +332,34 @@ func TestValidateImportMode(t *testing.T) {
 	}
 }
 
-// TestFilterServicesByVCLServiceID tests the service filtering helper function
-func TestFilterServicesByVCLServiceID(t *testing.T) {
+type fakeServicesClient struct {
+	services  map[string]*fastly.Service
+	err       error
+	listed    []*fastly.Service
+	listErr   error
+	calledIDs []string
+	listCalls int
+}
+
+func (f *fakeServicesClient) GetService(_ context.Context, i *fastly.GetServiceInput) (*fastly.Service, error) {
+	f.calledIDs = append(f.calledIDs, i.ServiceID)
+	if f.err != nil {
+		return nil, f.err
+	}
+	if svc, ok := f.services[i.ServiceID]; ok {
+		return svc, nil
+	}
+	// The Fastly API answers 400, not 404, for an unknown service ID.
+	return nil, &fastly.HTTPError{StatusCode: http.StatusBadRequest}
+}
+
+func (f *fakeServicesClient) ListServices(_ context.Context, _ *fastly.ListServicesInput) ([]*fastly.Service, error) {
+	f.listCalls++
+	return f.listed, f.listErr
+}
+
+// TestFetchVCLService tests fetching a single VCL service by ID without listing all services
+func TestFetchVCLService(t *testing.T) {
 	vclType := "vcl"
 	wasmType := "wasm"
 	id1 := "abc123"
@@ -338,63 +367,243 @@ func TestFilterServicesByVCLServiceID(t *testing.T) {
 	name1 := "VCL Service"
 	name2 := "Compute Service"
 
-	services := []*fastly.Service{
-		{ServiceID: &id1, Name: &name1, Type: &vclType},
-		{ServiceID: &id2, Name: &name2, Type: &wasmType},
+	otherID := "other789"
+	services := map[string]*fastly.Service{
+		id1:           {ServiceID: &id1, Name: &name1, Type: &vclType},
+		id2:           {ServiceID: &id2, Name: &name2, Type: &wasmType},
+		"emptyresp":   {},
+		"mismatch":    {ServiceID: &otherID, Name: &name1, Type: &vclType},
+		"notype":      {ServiceID: fastly.ToPointer("notype"), Name: &name1},
+		"nilresponse": nil,
 	}
 
 	tests := []struct {
 		name         string
 		vclServiceID string
-		expectCount  int
-		expectError  bool
+		clientErr    error
+		expectCalls  int
+		expectError  string
+		expectStatus int
 	}{
 		{
-			name:         "empty ID returns all services",
-			vclServiceID: "",
-			expectCount:  2,
-			expectError:  false,
-		},
-		{
 			name:         "valid VCL service ID returns that service",
-			vclServiceID: "abc123",
-			expectCount:  1,
-			expectError:  false,
+			vclServiceID: id1,
+			expectCalls:  1,
 		},
 		{
 			name:         "non-VCL service ID returns error",
-			vclServiceID: "def456",
-			expectCount:  0,
-			expectError:  true,
+			vclServiceID: id2,
+			expectCalls:  1,
+			expectError:  "is not a VCL service",
 		},
 		{
-			name:         "unknown service ID returns error",
+			name:         "unknown service ID (API 400) returns not found error",
 			vclServiceID: "unknown",
-			expectCount:  0,
-			expectError:  true,
+			expectCalls:  1,
+			expectError:  "no service found with ID unknown",
+			expectStatus: http.StatusBadRequest,
+		},
+		{
+			name:         "API 404 returns not found error",
+			vclServiceID: id1,
+			clientErr:    &fastly.HTTPError{StatusCode: http.StatusNotFound},
+			expectCalls:  1,
+			expectError:  "no service found with ID abc123",
+			expectStatus: http.StatusNotFound,
+		},
+		{
+			name:         "other API errors are propagated",
+			vclServiceID: id1,
+			clientErr:    &fastly.HTTPError{StatusCode: http.StatusForbidden},
+			expectCalls:  1,
+			expectError:  "error fetching service abc123",
+			expectStatus: http.StatusForbidden,
+		},
+		{
+			name:         "dot ID is rejected without a request",
+			vclServiceID: ".",
+			expectError:  "invalid service ID",
+		},
+		{
+			name:         "dot-dot ID is rejected without a request",
+			vclServiceID: "..",
+			expectError:  "invalid service ID",
+		},
+		{
+			name:         "ID with path characters is rejected without a request",
+			vclServiceID: "abc/def",
+			expectError:  "invalid service ID",
+		},
+		{
+			name:         "empty ID is rejected without a request",
+			vclServiceID: "",
+			expectError:  "invalid service ID",
+		},
+		{
+			name:         "response without an ID is rejected",
+			vclServiceID: "emptyresp",
+			expectCalls:  1,
+			expectError:  "returned service ID",
+		},
+		{
+			name:         "response with a different ID is rejected",
+			vclServiceID: "mismatch",
+			expectCalls:  1,
+			expectError:  "returned service ID",
+		},
+		{
+			name:         "response without a type is rejected",
+			vclServiceID: "notype",
+			expectCalls:  1,
+			expectError:  "has no type",
+		},
+		{
+			name:         "nil response without error is rejected",
+			vclServiceID: "nilresponse",
+			expectCalls:  1,
+			expectError:  "returned no data",
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result, err := filterServicesByVCLServiceID(services, tt.vclServiceID)
-			if tt.expectError && err == nil {
-				t.Error("Expected error but got none")
+			getter := &fakeServicesClient{services: services, err: tt.clientErr}
+			svc, err := fetchVCLService(context.Background(), getter, tt.vclServiceID)
+
+			if len(getter.calledIDs) != tt.expectCalls {
+				t.Errorf("Expected %d GetService call(s), got %v", tt.expectCalls, getter.calledIDs)
 			}
-			if !tt.expectError && err != nil {
-				t.Errorf("Expected no error but got: %v", err)
-			}
-			if !tt.expectError && len(result) != tt.expectCount {
-				t.Errorf("Expected %d services, got %d", tt.expectCount, len(result))
-			}
-			// When filtering to a specific service, verify it's the correct one
-			if !tt.expectError && tt.vclServiceID != "" && len(result) == 1 {
-				if result[0].ServiceID == nil || *result[0].ServiceID != tt.vclServiceID {
-					t.Errorf("Expected service ID %s, got %v", tt.vclServiceID, result[0].ServiceID)
+			for _, id := range getter.calledIDs {
+				if id != tt.vclServiceID {
+					t.Errorf("Expected GetService call for %s, got %s", tt.vclServiceID, id)
 				}
+			}
+
+			if tt.expectError != "" {
+				if err == nil {
+					t.Fatalf("Expected error containing %q but got none", tt.expectError)
+				}
+				if !strings.Contains(err.Error(), tt.expectError) {
+					t.Errorf("Expected error containing %q, got %q", tt.expectError, err.Error())
+				}
+				if tt.expectStatus != 0 {
+					var httpErr *fastly.HTTPError
+					if !errors.As(err, &httpErr) || httpErr.StatusCode != tt.expectStatus {
+						t.Errorf("Expected wrapped HTTP %d error, got %v", tt.expectStatus, err)
+					}
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Expected no error but got: %v", err)
+			}
+			if svc == nil || svc.ServiceID == nil || *svc.ServiceID != tt.vclServiceID {
+				t.Errorf("Expected service ID %s, got %v", tt.vclServiceID, svc)
 			}
 		})
 	}
+}
+
+// TestSelectServices verifies that a single-service run never lists the whole
+// account, which is slow on accounts with many services.
+func TestSelectServices(t *testing.T) {
+	vclType := "vcl"
+	id := "abc123"
+	name := "VCL Service"
+	svc := &fastly.Service{ServiceID: &id, Name: &name, Type: &vclType}
+
+	t.Run("with service ID fetches only that service", func(t *testing.T) {
+		client := &fakeServicesClient{services: map[string]*fastly.Service{id: svc}}
+		got, detailed, err := selectServices(context.Background(), client, id)
+		if err != nil {
+			t.Fatalf("Expected no error but got: %v", err)
+		}
+		if client.listCalls != 0 {
+			t.Errorf("Expected no ListServices calls, got %d", client.listCalls)
+		}
+		if len(client.calledIDs) != 1 {
+			t.Errorf("Expected one GetService call, got %v", client.calledIDs)
+		}
+		if len(got) != 1 || got[0] != svc {
+			t.Errorf("Expected only the fetched service, got %v", got)
+		}
+		if !detailed {
+			t.Error("Expected services fetched by ID to be marked as detailed")
+		}
+	})
+
+	t.Run("with service ID propagates fetch errors", func(t *testing.T) {
+		client := &fakeServicesClient{}
+		if _, _, err := selectServices(context.Background(), client, "unknown"); err == nil {
+			t.Error("Expected error but got none")
+		}
+		if client.listCalls != 0 {
+			t.Errorf("Expected no ListServices calls, got %d", client.listCalls)
+		}
+	})
+
+	t.Run("without service ID lists all services", func(t *testing.T) {
+		client := &fakeServicesClient{listed: []*fastly.Service{svc, svc}}
+		got, detailed, err := selectServices(context.Background(), client, "")
+		if err != nil {
+			t.Fatalf("Expected no error but got: %v", err)
+		}
+		if client.listCalls != 1 {
+			t.Errorf("Expected one ListServices call, got %d", client.listCalls)
+		}
+		if len(client.calledIDs) != 0 {
+			t.Errorf("Expected no GetService calls, got %v", client.calledIDs)
+		}
+		if len(got) != 2 {
+			t.Errorf("Expected 2 services, got %d", len(got))
+		}
+		if detailed {
+			t.Error("Expected listed services not to be marked as detailed")
+		}
+	})
+
+	t.Run("without service ID propagates list errors", func(t *testing.T) {
+		client := &fakeServicesClient{listErr: errors.New("boom")}
+		if _, _, err := selectServices(context.Background(), client, ""); err == nil {
+			t.Error("Expected error but got none")
+		}
+	})
+}
+
+// TestServiceDetailsFor verifies that a service already fetched by ID is not
+// fetched again for its dynamic snippets.
+func TestServiceDetailsFor(t *testing.T) {
+	id := "abc123"
+	listed := &fastly.Service{ServiceID: &id}
+	details := &fastly.Service{ServiceID: &id, ActiveVersion: fastly.ToPointer(3)}
+
+	t.Run("detailed service is reused without a request", func(t *testing.T) {
+		client := &fakeServicesClient{}
+		got, err := serviceDetailsFor(context.Background(), client, listed, id, true)
+		if err != nil {
+			t.Fatalf("Expected no error but got: %v", err)
+		}
+		if got != listed {
+			t.Errorf("Expected the same service to be returned, got %v", got)
+		}
+		if len(client.calledIDs) != 0 {
+			t.Errorf("Expected no GetService calls, got %v", client.calledIDs)
+		}
+	})
+
+	t.Run("listed service is fetched", func(t *testing.T) {
+		client := &fakeServicesClient{services: map[string]*fastly.Service{id: details}}
+		got, err := serviceDetailsFor(context.Background(), client, listed, id, false)
+		if err != nil {
+			t.Fatalf("Expected no error but got: %v", err)
+		}
+		if got != details {
+			t.Errorf("Expected fetched details, got %v", got)
+		}
+		if len(client.calledIDs) != 1 || client.calledIDs[0] != id {
+			t.Errorf("Expected one GetService call for %s, got %v", id, client.calledIDs)
+		}
+	})
 }
 
 // TestImportNGWAFWorkspaces tests the NGWAF workspace import function with minimal verification
