@@ -84,20 +84,21 @@
 - **Not yet supported under `-provider beta`** (the tool prints a "not yet mapped" message and skips these rather than guess): `fastly_tls_configuration`, `fastly_user`, `fastly_service_authorization` (none appear in fastly-beta's documented resources as of this writing — confirm whether dropped, renamed, or undocumented pre-release before relying on parity), dynamic snippet content (ambiguous between `fastly_service_dynamic_snippet_content` and `fastly_service_dynamic_vcl_snippet` in the beta docs), and nothing else NGWAF-related.
 - **NGWAF under beta**: workspaces, account/workspace lists (`fastly_ngwaf_{country,ip,signal,string,wildcard}_list` and workspace variants), rules (request, signal, rate limit), signals, alert integrations and redactions are discovered with `terraform query` (27 NGWAF `list` blocks in `fastly.tfquery.hcl`; `-import ngwaf` writes an NGWAF-only file). Thresholds and enabled virtual patches stay hand-written imports because their query output is unusable. The templated signal rule block is off unless `-include-templated-signal-rules` is set. Use `-query-limit N` (default 1000) to change the `limit` on each `list` block.
 
+> **Classic provider note:** the classic `fastly/fastly` provider only reads `FASTLY_API_KEY`. The Makefile mirrors `FASTLY_API_TOKEN` into it automatically; if you run `terraform` by hand under the classic provider, also run `export FASTLY_API_KEY="$FASTLY_API_TOKEN"`.
+
 ### Beta Workflow
 
 1. Copy the beta provider config over the classic one (a root module can only have one active, since both use the local provider name `fastly`): `cp providers-beta.tf.example providers.tf`
 2. `terraform init`
-3. `export FASTLY_API_KEY="your-fastly-api-token"` (still required — this is what the Go tool itself uses to call the Fastly REST API for discovery, independent of what the Terraform provider reads)
-4. `export FASTLY_API_TOKEN="your-fastly-api-token"` (the fastly-beta *provider*, at `terraform apply`/`terraform query` time, reads this instead of `FASTLY_API_KEY`)
-5. `./fastly-terraformer -provider beta` — writes `import.tf` (hand-written imports only, per the list above) and `fastly.tfquery.hcl` (one `list` block per query-covered resource type)
-6. `terraform query -generate-config-out=generated.tf` — discovers services, domains, backends, conditions, VCL, ACLs, and logging endpoints
-7. `terraform plan -generate-config-out=generated.tf` — fills in the hand-written-import resources' attributes
-8. Review `import.tf` and `generated.tf`, then `terraform apply`
+3. `export FASTLY_API_TOKEN="your-fastly-api-token"` (the only credential you set: both the Go tool, for discovery, and the fastly-beta *provider*, at `terraform plan`/`query` time, read it)
+4. `./fastly-terraformer -provider beta` — writes `import.tf` (hand-written imports only, per the list above) and `fastly.tfquery.hcl` (one `list` block per query-covered resource type)
+5. `terraform query -generate-config-out=generated.tf` — discovers services, domains, backends, conditions, VCL, ACLs, and logging endpoints
+6. `terraform plan -generate-config-out=generated.tf` — fills in the hand-written-import resources' attributes
+7. Review `import.tf` and `generated.tf`, then `terraform apply`
 
 Unlike the classic provider (and fastly-beta's own auto-compatibility family), the explicit family does **not** clone or activate service versions automatically — generated resources are pinned to whatever version was active (or latest) at discovery time, and further edits require you to manage version cloning/activation yourself.
 
-Makefile shortcuts: `make query` (build + discover + generate) and `make rerun-query` (clean + `make query`).
+Makefile shortcuts: `make ngwaf` (build + discover NGWAF resources via `terraform query` + plan) and `make rengwaf` (clean + `make ngwaf`). There is no all-resources make target; run `./fastly-terraformer -provider beta` and `terraform query -generate-config-out=generated-query.tf` by hand for that.
 
 ## Currently Unsupported Resources (Not Imported)
 
@@ -154,7 +155,7 @@ go build -o fastly-terraformer
 Set your Fastly API token:
 
 ```bash
-export FASTLY_API_KEY="your-fastly-api-token-here"
+export FASTLY_API_TOKEN="your-fastly-api-token-here"
 ```
 
 For Terraform generation with sensitive fields:
@@ -202,7 +203,7 @@ Restricts the import to a single VCL service, identified by its Fastly service I
 **Example:**
 
 ```bash
-export FASTLY_API_KEY="your-fastly-api-token-here"
+export FASTLY_API_TOKEN="your-fastly-api-token-here"
 ./fastly-terraformer -import all -vcl-service-id abc123def456
 ```
 
@@ -210,7 +211,7 @@ export FASTLY_API_KEY="your-fastly-api-token-here"
 
 1. **Generate import blocks**:
    ```bash
-   export FASTLY_API_KEY="your-token"
+   export FASTLY_API_TOKEN="your-token"
    export FASTLY_TF_DISPLAY_SENSITIVE_FIELDS="true"
    ./fastly-terraformer
    ```
@@ -235,14 +236,14 @@ export FASTLY_API_KEY="your-fastly-api-token-here"
 The repository includes convenient Make targets:
 
 ```bash
-# Clean previous runs and import all resources
-make rerun
-
-# Clean previous runs and import only NGWAF resources  
+# Clean previous runs and import only NGWAF resources (beta provider)
 make rengwaf
 
-# Build and run
-make run
+# Build and run (NGWAF only, beta provider)
+make ngwaf
+
+# Initialize Terraform
+make build
 
 # Clean generated files
 make clean
@@ -326,8 +327,8 @@ Tests cover:
 
 ### Common Issues
 
-1. **"FASTLY_API_KEY environment variable not set"**
-   - Ensure you've exported your Fastly API token: `export FASTLY_API_KEY="your-token"`
+1. **"FASTLY_API_TOKEN environment variable not set"**
+   - Ensure you've exported your Fastly API token: `export FASTLY_API_TOKEN="your-token"`
 
 2. **"No services/workspaces found"**  
    - Verify your API token has the necessary permissions

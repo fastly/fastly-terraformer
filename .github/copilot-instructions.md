@@ -207,7 +207,7 @@ workspaceLists, err := client.NGWAFListWorkspaceLists(&lists.ListWorkspaceListsR
 
 ### Required Environment Variables
 ```bash
-export FASTLY_API_KEY="your-fastly-api-token"
+export FASTLY_API_TOKEN="your-fastly-api-token"
 export FASTLY_TF_DISPLAY_SENSITIVE_FIELDS="true"  # Optional, for Terraform generation
 ```
 
@@ -241,8 +241,7 @@ go build -o fastly-terraformer .
 make clean
 
 # Full workflow shortcuts
-make rerun      # Clean and import all resources
-make rengwaf    # Clean and import NGWAF only
+make rengwaf    # Clean and import NGWAF only (beta provider)
 ```
 
 ## Output Files
@@ -340,7 +339,7 @@ func TestImportNewResourceType(t *testing.T) {
 ## Troubleshooting Guidelines
 
 ### Common Issues
-1. **API Key Issues**: Verify `FASTLY_API_KEY` is set and has proper permissions
+1. **API Key Issues**: Verify `FASTLY_API_TOKEN` is set and has proper permissions
 2. **Empty Results**: Check API token permissions and resource availability
 3. **Import ID Errors**: Ensure correct format for different resource types
 4. **Build Issues**: Run `go mod tidy` to fix dependency problems

@@ -12,14 +12,13 @@
 #   2. Copy this file to providers.tf: cp providers-beta.tf.example providers.tf
 #   3. terraform init
 #
-# Note: the fastly-beta provider reads FASTLY_API_TOKEN (api_token), not the
-# FASTLY_API_KEY (api_key) that the classic provider and this tool's own Fastly API
-# discovery calls use. Set both env vars when switching to beta mode.
+# Note: the fastly-beta provider and this tool both read FASTLY_API_TOKEN (api_token),
+# so that is the only credential you need to set.
 terraform {
   required_providers {
     fastly = {
       source  = "fastly/fastly-beta"
-      version = ">= 0.2.9"
+      version = ">= 0.3.1"
     }
   }
 }

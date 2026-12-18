@@ -1871,6 +1871,12 @@ func importNGWAFWorkspaceScopedResources(client *fastly.Client, rootBody *hclwri
 					if threshold.ThresholdID == "" {
 						continue
 					}
+					// The provider requires name to be 3-50 chars, so unnamed thresholds
+					// (e.g. auto-created for virtual patches) cannot be generated.
+					if len(threshold.Name) < 3 {
+						fmt.Printf("      Skipping NGWAF threshold %s: name %q is shorter than the provider's 3-character minimum.\n", threshold.ThresholdID, threshold.Name)
+						continue
+					}
 
 					importID := fmt.Sprintf("%s/%s", workspace.WorkspaceID, threshold.ThresholdID)
 
@@ -1967,7 +1973,7 @@ func main() {
 		fmt.Fprintf(os.Stderr, "  all    Import all resources (Fastly services, dynamic snippets, NGWAF workspaces, lists, rules, signals, etc.) - default\n")
 		fmt.Fprintf(os.Stderr, "  ngwaf  Import only NGWAF-specific resources (workspaces, lists, rules, signals, and all NGWAF sub-resources)\n")
 		fmt.Fprintf(os.Stderr, "\nEnvironment Variables:\n")
-		fmt.Fprintf(os.Stderr, "  FASTLY_API_KEY  Your Fastly API token (required)\n")
+		fmt.Fprintf(os.Stderr, "  FASTLY_API_TOKEN  Your Fastly API token (required)\n")
 		fmt.Fprintf(os.Stderr, "\nExamples:\n")
 		fmt.Fprintf(os.Stderr, "  %s                                      # Import all resources\n", os.Args[0])
 		fmt.Fprintf(os.Stderr, "  %s -import all                          # Import all resources (explicit)\n", os.Args[0])
@@ -2004,9 +2010,9 @@ func main() {
 	fmt.Printf("Import mode: %s\n", *importMode)
 
 	// --- 1. Initialize Fastly Client ---
-	apiToken := os.Getenv("FASTLY_API_KEY")
+	apiToken := os.Getenv("FASTLY_API_TOKEN")
 	if apiToken == "" {
-		log.Fatal("FASTLY_API_KEY environment variable not set. Please set it before running the program.")
+		log.Fatal("FASTLY_API_TOKEN environment variable not set. Please set it before running the program.")
 	}
 
 	client, err := fastly.NewClient(apiToken)
